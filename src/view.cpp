@@ -341,27 +341,120 @@ public:
     const auto [first, last] = Ordered();
     const int visible_columns = std::min(session_->snapshot.size.columns,
         static_cast<int>(std::min(1000.0F, std::ceil(bounds_.width / width_))));
+    const bool has_selection = HasSelection();
     for (int row = draft_shift_; row < session_->snapshot.size.rows && Box(row, 0).y < bounds_.y + bounds_.height;
          ++row) {
+      const auto logical_row = top + row;
+      // Pass 1: merge contiguous same-color non-default background spans so
+      // later glyphs never get clipped or overwritten by adjacent cells.
+      bool has_bg = false;
+      int bg_start = 0;
+      int bg_span = 0;
+      Color bg_color{};
+      const auto flush_bg = [&] {
+        if (!has_bg) return;
+        paint.DrawRect(Box(row, bg_start, bg_span), bg_color);
+        has_bg = false;
+      };
       for (int col = 0; col < visible_columns;) {
-        const auto cell = session_->Cell(top + row, col);
+        const auto cell = session_->Cell(logical_row, col);
         const int span = std::max(1, static_cast<int>(cell.width));
         auto foreground = ColorFor(cell.fg, true);
         auto background = ColorFor(cell.bg, false);
         if (cell.attrs.reverse) std::swap(foreground, background);
-        const CellPosition start{top + row, col};
-        const CellPosition end{top + row, col + span - 1};
-        if (HasSelection() && start <= last && end >= first) background = spec_.palette.selection;
-        auto rect = Box(row, col, span);
-        if (background != spec_.palette.background) paint.DrawRect(rect, background);
-        TextStyle style{.font = spec_.font, .foreground = foreground};
-        if (cell.attrs.bold) style.font = style.font.WithWeight(FontWeight::Bold);
-        if (cell.attrs.italic) style.font = style.font.WithSlant(FontSlant::Italic);
-        if (cell.attrs.underline) style.decoration = style.decoration | TextDecoration::Underline;
-        if (cell.attrs.strike) style.decoration = style.decoration | TextDecoration::StrikeThrough;
-        Draw(paint, rect, CellText(cell), style);
+        const CellPosition start{logical_row, col};
+        const CellPosition end{logical_row, col + span - 1};
+        if (has_selection && start <= last && end >= first) background = spec_.palette.selection;
+        if (background != spec_.palette.background) {
+          if (has_bg && bg_color == background && bg_start + bg_span == col) {
+            bg_span += span;
+          } else {
+            flush_bg();
+            bg_start = col;
+            bg_span = span;
+            bg_color = background;
+            has_bg = true;
+          }
+        } else {
+          flush_bg();
+        }
         col += span;
       }
+      flush_bg();
+
+      // Pass 2: batch contiguous same-style printable ASCII runs while placing
+      // wide or non-ASCII glyphs at exact cell origins without per-cell clips.
+      std::string run_text;
+      int run_start = 0;
+      int run_cols = 0;
+      CellStyleKey run_style{};
+      const auto flush_run = [&] {
+        if (run_text.empty()) return;
+        if (!run_style.underline && !run_style.strike) {
+          while (!run_text.empty() && run_text.back() == ' ') {
+            run_text.pop_back();
+            --run_cols;
+          }
+        }
+        if (!run_text.empty() && run_cols > 0) {
+          Draw(paint, Box(row, run_start, run_cols), std::move(run_text), MakeTextStyle(run_style));
+        }
+        run_text.clear();
+        run_cols = 0;
+      };
+      for (int col = 0; col < visible_columns;) {
+        const auto cell = session_->Cell(logical_row, col);
+        const int span = std::max(1, static_cast<int>(cell.width));
+        auto foreground = ColorFor(cell.fg, true);
+        auto background = ColorFor(cell.bg, false);
+        if (cell.attrs.reverse) std::swap(foreground, background);
+        const CellStyleKey style_key{
+            .foreground = foreground,
+            .bold = cell.attrs.bold != 0,
+            .italic = cell.attrs.italic != 0,
+            .underline = cell.attrs.underline != 0,
+            .strike = cell.attrs.strike != 0,
+        };
+        const std::uint32_t first_scalar = cell.chars[0];
+        const bool blank = !first_scalar || first_scalar == Continuation || cell.attrs.conceal ||
+                           (first_scalar == ' ' && cell.chars[1] == 0);
+        if (blank) {
+          if (style_key.underline || style_key.strike) {
+            if (!run_text.empty() && run_style == style_key && run_start + run_cols == col) {
+              run_text.append(static_cast<std::size_t>(span), ' ');
+              run_cols += span;
+            } else {
+              flush_run();
+              run_start = col;
+              run_cols = span;
+              run_style = style_key;
+              run_text.assign(static_cast<std::size_t>(span), ' ');
+            }
+          } else if (!run_text.empty() && run_style == style_key && run_start + run_cols == col &&
+                     span == 1 && run_text.back() != ' ') {
+            run_text.push_back(' ');
+            run_cols += 1;
+          } else {
+            flush_run();
+          }
+        } else if (span == 1 && first_scalar >= 0x21 && first_scalar <= 0x7E && cell.chars[1] == 0) {
+          if (!run_text.empty() && run_style == style_key && run_start + run_cols == col) {
+            run_text.push_back(static_cast<char>(first_scalar));
+            run_cols += 1;
+          } else {
+            flush_run();
+            run_start = col;
+            run_cols = 1;
+            run_style = style_key;
+            run_text.assign(1, static_cast<char>(first_scalar));
+          }
+        } else {
+          flush_run();
+          Draw(paint, Box(row, col, span), CellText(cell), MakeTextStyle(style_key));
+        }
+        col += span;
+      }
+      flush_run();
     }
     for (const auto& glyph : draft_) {
       if (glyph.bounds.y < bounds_.y || glyph.bounds.y >= bounds_.y + bounds_.height) continue;
@@ -396,6 +489,15 @@ public:
   }
 
 private:
+  struct CellStyleKey {
+    Color foreground;
+    bool bold = false;
+    bool italic = false;
+    bool underline = false;
+    bool strike = false;
+    bool operator==(const CellStyleKey&) const = default;
+  };
+
   struct Glyph {
     Rect bounds;
     std::string text;
@@ -562,13 +664,22 @@ private:
     return Color::Rgb(color.rgb.red, color.rgb.green, color.rgb.blue);
   }
 
+  TextStyle MakeTextStyle(const CellStyleKey& key) const {
+    TextStyle style{.font = spec_.font, .foreground = key.foreground};
+    if (key.bold) style.font = style.font.WithWeight(FontWeight::Bold);
+    if (key.italic) style.font = style.font.WithSlant(FontSlant::Italic);
+    if (key.underline) style.decoration = style.decoration | TextDecoration::Underline;
+    if (key.strike) style.decoration = style.decoration | TextDecoration::StrikeThrough;
+    return style;
+  }
+
   void Draw(PaintContext& paint, Rect rect, std::string text, const TextStyle& style) const {
-    if (text.empty() || text == " ") return;
-    paint.PushClip(rect);
+    if (text.empty()) return;
+    if (style.decoration == TextDecoration::None &&
+        std::ranges::all_of(text, [](char ch) { return ch == ' '; })) return;
     rect.y += std::max(0.0F, (height_ - text_height_) / 2);
     rect.width += width_;
     paint.DrawText(rect, std::move(text), style, LayoutOptions);
-    paint.PopClip();
   }
 
   void BuildDraft() {

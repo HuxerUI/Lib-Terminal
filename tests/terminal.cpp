@@ -312,6 +312,41 @@ void CursorVisibility() {
   Check(cursor_painted(), "Restore the cursor without moving it");
 }
 
+std::size_t CountOccurrences(std::string_view haystack, std::string_view needle) {
+  std::size_t count = 0;
+  std::size_t pos = 0;
+  while ((pos = haystack.find(needle, pos)) != std::string_view::npos) {
+    ++count;
+    pos += needle.size();
+  }
+  return count;
+}
+
+void BatchedPaint() {
+  static constexpr std::array<std::string_view, 1> chunks{"\x1b[44mhello world\x1b[0m \x1b[32m\xE4\xB8\xAD\x1b[0m"};
+  auto fixture = std::make_shared<Fixture>();
+  std::array<Color, 16> ansi{};
+  ansi[2] = Color{0.25F, 0.5F, 0.75F, 1.0F};
+  ansi[4] = Color{0.125F, 0.25F, 0.875F, 1.0F};
+  fixture->style.ansi = ansi;
+  auto trace = std::make_shared<TransportTrace>();
+  const auto app = TestApp(fixture, [weak = std::weak_ptr(fixture), trace] {
+    UseApplicationTaskScope().Launch([weak, trace]() -> Task<void> {
+      auto result = co_await OpenTransportAsync(std::make_unique<MemoryBackend>(trace, chunks));
+      if (auto fixture = weak.lock()) fixture->session = std::move(result).Value();
+    });
+  });
+  UiTest ui(app, {.viewport = {520, 320}});
+  Wait(ui, [&] { return HasText(ui, "hello world \xE4\xB8\xAD"); }, "Render styled ASCII run and CJK glyph");
+  const auto paint = ui.CaptureSnapshot().ToString();
+  Check(CountOccurrences(paint, "push-clip") == 1, "Paint grid uses only the outer terminal viewport clip");
+  Check(paint.find("\"hello world\"") != std::string::npos,
+        "Contiguous same-style ASCII cells are batched into one text draw");
+  Check(paint.find("\"\xE4\xB8\xAD\"") != std::string::npos, "Wide non-ASCII glyph is drawn separately");
+  Check(CountOccurrences(paint, "blue=0.875000") == 1,
+        "Contiguous same-color background cells merge into a single rectangle");
+}
+
 #if defined(_WIN32) || defined(__linux__)
 void WaitForProcess(UiTest& ui, const std::function<bool()>& condition, const char* message) {
   const auto deadline = std::chrono::steady_clock::now() + 10s;
@@ -366,6 +401,7 @@ int main() {
     }
     CopyScrollback();
     CursorVisibility();
+    BatchedPaint();
     try {
       Transport();
     } catch (const std::exception& error) {
