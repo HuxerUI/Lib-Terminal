@@ -215,8 +215,10 @@ void CopyScrollback() {
 
 struct TransportTrace {
   std::vector<TerminalSize> sizes;
+  std::vector<std::string> writes;
   std::size_t chunks_read = 0;
   bool closed = false;
+  bool keep_open = false;
 };
 
 class MemoryBackend final : public TerminalBackend {
@@ -226,6 +228,9 @@ public:
 
   Task<TerminalResult<TerminalRead>> ReadAsync(std::size_t maximum_bytes) override {
     co_await Delay(25ms);
+    while (!trace_->closed && trace_->keep_open && trace_->chunks_read == chunks_.size()) {
+      co_await Delay(25ms);
+    }
     if (trace_->closed) {
       co_return TerminalResult<TerminalRead>::Failure({TerminalErrorCode::Closed, "Closed"});
     }
@@ -239,7 +244,10 @@ public:
     co_return TerminalResult<TerminalRead>::Success(std::move(bytes));
   }
 
-  Task<TerminalResult<void>> WriteAsync(Bytes) override { co_return TerminalResult<void>::Success(); }
+  Task<TerminalResult<void>> WriteAsync(Bytes bytes) override {
+    trace_->writes.emplace_back(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    co_return TerminalResult<void>::Success();
+  }
 
   Task<TerminalResult<void>> ResizeAsync(TerminalSize size) override {
     trace_->sizes.push_back(size);
@@ -312,6 +320,47 @@ void CursorVisibility() {
   Check(cursor_painted(), "Restore the cursor without moving it");
 }
 
+void PasteShortcut() {
+  static constexpr std::array<std::string_view, 1> chunks{"ready\r\n"};
+  auto fixture = std::make_shared<Fixture>();
+  auto trace = std::make_shared<TransportTrace>();
+  trace->keep_open = true;
+  const auto app = TestApp(fixture, [weak = std::weak_ptr(fixture), trace] {
+    const auto fixture = weak.lock();
+    fixture->clipboard = UseApplication().Clipboard();
+    UseApplicationTaskScope().Launch([weak, trace]() -> Task<void> {
+      auto result = co_await OpenTransportAsync(std::make_unique<MemoryBackend>(trace, chunks));
+      if (auto fixture = weak.lock()) fixture->session = std::move(result).Value();
+    });
+  });
+  UiTest ui(app, {.viewport = {520, 320}});
+  Wait(ui, [&] { return HasText(ui, "ready"); }, "Render ready prompt for paste test");
+  ui.Find(UiSelector::Key("terminal")).Tap();
+  Check(fixture->clipboard->WriteText("pasted"), "Seed clipboard for paste test");
+
+  const auto joined_writes = [&] {
+    std::string out;
+    for (const auto& chunk : trace->writes) out += chunk;
+    return out;
+  };
+
+  ui.PressKey(Key::V, {.control = true});
+  Wait(ui, [&] { return joined_writes().find('\x16') != std::string::npos; },
+       "Ctrl+V forwards literal ^V (0x16) to the terminal backend");
+  Check(joined_writes().find("pasted") == std::string::npos, "Ctrl+V must not paste clipboard text");
+
+  trace->writes.clear();
+  ui.PressKey(Key::V, {.shift = true, .control = true});
+  Wait(ui, [&] { return joined_writes().find("pasted") != std::string::npos; },
+       "Ctrl+Shift+V pastes clipboard text");
+
+  trace->writes.clear();
+  ui.PressKey(Key::V, {.meta = true});
+  Wait(ui, [&] { return joined_writes().find("pasted") != std::string::npos; },
+       "Meta+V pastes clipboard text");
+  trace->closed = true;
+}
+
 #if defined(_WIN32) || defined(__linux__)
 void WaitForProcess(UiTest& ui, const std::function<bool()>& condition, const char* message) {
   const auto deadline = std::chrono::steady_clock::now() + 10s;
@@ -366,6 +415,7 @@ int main() {
     }
     CopyScrollback();
     CursorVisibility();
+    PasteShortcut();
     try {
       Transport();
     } catch (const std::exception& error) {

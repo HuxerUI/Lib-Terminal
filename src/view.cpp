@@ -234,7 +234,7 @@ public:
       if (HasSelection()) Copy();
       return true;
     }
-    if ((mods.meta || mods.control) && event.key == Key::V) {
+    if ((mods.meta || (mods.control && mods.shift)) && event.key == Key::V) {
       if (!event.repeat && CanPaste()) ReadPaste();
       return true;
     }
@@ -665,8 +665,18 @@ View Terminal(TerminalSession session, TerminalStyle style) {
             Surface{model, style.font, style.line_height_scale, palette, focus, UseTaskScope(), UseDialog()})
       .On<ViewEvents::KeyIntercept>([model](const KeyEvent& event) {
         const auto mods = event.modifiers;
-        return event.type == KeyEventType::Down && event.key == Key::C && mods.control &&
-            !mods.shift && !mods.meta && !mods.alt && !model->composing && model->Interrupt();
+        if (event.type != KeyEventType::Down || !mods.control || mods.shift || mods.meta || mods.alt ||
+            model->composing) {
+          return false;
+        }
+        if (event.key == Key::C) return model->Interrupt();
+        if (event.key == Key::V && !model->commands && model->IsOpen()) {
+          model->viewport_top.reset();
+          vterm_keyboard_unichar(model->terminal.get(), 'v', detail::Modifiers(mods));
+          if (model->update_view) model->update_view();
+          return true;
+        }
+        return false;
       })
       .On<ViewEvents::ScrollInput>([model](const ScrollInputEvent& event) {
         return model->scroll_view && model->scroll_view(event);
