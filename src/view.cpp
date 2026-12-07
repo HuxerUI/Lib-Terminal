@@ -178,21 +178,24 @@ public:
       touch_selected_ = false;
       report_mouse_ = !touch && session_->mouse_mode && !event.modifiers.shift && !session_->viewport_top;
       const auto cell = Hit(event.position);
+      down_cell_ = cell;
       if (report_mouse_) {
+        last_mouse_ = cell;
         ReportMouse(cell, event.modifiers);
         vterm_mouse_button(session_->terminal.get(), 1, true, detail::Modifiers(event.modifiers));
       } else if (!touch) {
+        const bool had_selection = selection_.has_value();
         selection_.reset();
         if (event.modifiers.control || event.modifiers.meta) {
           if (const auto link = LinkAt(cell); !link.empty()) {
             EmitEvent<TerminalEvents::LinkActivated>(link);
             pointer_.reset();
-            Refresh();
+            if (had_selection) InvalidatePaint();
             return PointerResult::Handled;
           }
         }
+        if (had_selection) InvalidatePaint();
       }
-      Refresh();
       return PointerResult::Capture;
     }
     if (pointer_ != event.pointer_id) return PointerResult::Ignored;
@@ -208,9 +211,18 @@ public:
         return PointerResult::Handled;
       }
       const auto cell = Hit(event.position);
-      if (report_mouse_) ReportMouse(cell, event.modifiers);
-      else if (cell != Hit(down_) || selection_) selection_ = std::pair{Hit(down_), cell};
-      Refresh();
+      if (report_mouse_) {
+        if (!last_mouse_ || *last_mouse_ != cell) {
+          last_mouse_ = cell;
+          ReportMouse(cell, event.modifiers);
+        }
+      } else if (cell != down_cell_ || selection_) {
+        const std::pair next{down_cell_, cell};
+        if (selection_ != next) {
+          selection_ = next;
+          InvalidatePaint();
+        }
+      }
       return PointerResult::Handled;
     }
     if (event.type == PointerEventType::Up || event.type == PointerEventType::Cancel) {
@@ -284,7 +296,7 @@ public:
   bool ClearSelection() override {
     if (!selection_) return false;
     selection_.reset();
-    Refresh();
+    InvalidatePaint();
     return true;
   }
 
@@ -301,9 +313,12 @@ public:
       while (last.column + 1 < session_->snapshot.size.columns &&
              is_word({last.row, last.column + 1})) ++last.column;
     }
-    selection_ = std::pair{first, last};
+    const std::pair next{first, last};
     if (pointer_) touch_selected_ = true;
-    Refresh();
+    if (selection_ != next) {
+      selection_ = next;
+      InvalidatePaint();
+    }
     return true;
   }
 
@@ -312,8 +327,11 @@ public:
     auto [first, last] = Ordered();
     if (start_handle) first = std::min(Hit(point), last);
     else last = std::max(first, Hit(point));
-    selection_ = std::pair{first, last};
-    Refresh();
+    const std::pair next{first, last};
+    if (selection_ != next) {
+      selection_ = next;
+      InvalidatePaint();
+    }
     return true;
   }
 
@@ -643,6 +661,7 @@ private:
   std::optional<std::int64_t> pointer_;
   std::optional<CellPosition> last_mouse_;
   Point down_;
+  CellPosition down_cell_{};
   std::optional<std::pair<CellPosition, CellPosition>> selection_;
   std::optional<Rect> cursor_;
   std::optional<TerminalPalette> applied_palette_;
