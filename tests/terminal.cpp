@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -7,6 +8,15 @@
 #include <huxerui/huxerui.h>
 #include <huxerui/terminal.h>
 #include <huxerui/testing/ui_test.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <shellapi.h>
+
+#include "../src/windows_command.h"
+#endif
 
 using namespace huxerui;
 using namespace huxerui::terminal;
@@ -452,6 +462,27 @@ void PasteShortcut() {
   trace->closed = true;
 }
 
+#ifdef _WIN32
+void WindowsCommandLineQuoting() {
+  const std::array<std::wstring, 3> wsl{L"-d", L"Ubuntu", L"--exec"};
+  Check(huxerui::terminal::detail::BuildWindowsCommandLine(L"wsl.exe", wsl) == L"wsl.exe -d Ubuntu --exec",
+        "Windows leaves WSL switches and distro names unquoted");
+
+  const std::wstring executable = L"C:\\Program Files\\tool.exe";
+  const std::vector<std::wstring> args{L"", L"with spaces", L"tab\tsep", L"line\nbreak", L"a\\\"b",
+                                       L"C:\\Program Files\\", L"plain\\"};
+  const auto command = huxerui::terminal::detail::BuildWindowsCommandLine(executable, args);
+  int count = 0;
+  auto* parsed = CommandLineToArgvW(command.c_str(), &count);
+  Check(parsed != nullptr, "Parse a Windows command line");
+  const auto free_args = [](wchar_t** value) { LocalFree(value); };
+  const std::unique_ptr<wchar_t*, decltype(free_args)> owner(parsed, free_args);
+  Check(count == static_cast<int>(args.size() + 1) && executable == parsed[0] &&
+            std::equal(args.begin(), args.end(), parsed + 1),
+        "Preserve each argument through Windows command-line parsing");
+}
+#endif
+
 #if defined(_WIN32) || defined(__linux__)
 void WaitForProcess(UiTest& ui, const std::function<bool()>& condition, const char* message) {
   const auto deadline = std::chrono::steady_clock::now() + 10s;
@@ -508,6 +539,9 @@ int main() {
     CursorVisibility();
     SelectionDrag();
     PasteShortcut();
+#ifdef _WIN32
+    WindowsCommandLineQuoting();
+#endif
     try {
       Transport();
     } catch (const std::exception& error) {

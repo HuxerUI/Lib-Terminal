@@ -1,4 +1,5 @@
 #include "../../../src/session.h"
+#include "../../../src/windows_command.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -52,22 +53,6 @@ std::wstring Wide(std::string_view text) {
   std::wstring result(length, L'\0');
   MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), result.data(), length);
   return result;
-}
-
-std::wstring Quote(std::wstring_view argument) {
-  std::wstring result(1, L'"');
-  std::size_t slashes = 0;
-  for (wchar_t character : argument) {
-    if (character == L'\\') {
-      ++slashes;
-      continue;
-    }
-    result.append(character == L'"' ? slashes * 2 + 1 : slashes, L'\\');
-    result += character;
-    slashes = 0;
-  }
-  result.append(slashes * 2, L'\\');
-  return result + L'"';
 }
 
 std::wstring Environment(const TerminalShellOptions& options) {
@@ -249,8 +234,10 @@ TerminalResult<std::unique_ptr<TerminalBackend>> Start(TerminalShellOptions shel
       return Result::Failure(Error(TerminalErrorCode::Unsupported, "ConPTY is unavailable on this Windows version"));
     }
     auto executable = shell.executable.wstring();
-    std::wstring command = Quote(executable);
-    for (const auto& argument : shell.arguments) command += L' ' + Quote(Wide(argument));
+    std::vector<std::wstring> wide_arguments;
+    wide_arguments.reserve(shell.arguments.size());
+    for (const auto& argument : shell.arguments) wide_arguments.push_back(Wide(argument));
+    std::wstring command = BuildWindowsCommandLine(executable, wide_arguments);
     const auto directory = shell.working_directory ? shell.working_directory->wstring() : std::wstring{};
     auto environment = Environment(shell);
     auto [console_input, input] = Pipe();
