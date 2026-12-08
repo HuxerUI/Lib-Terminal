@@ -183,17 +183,9 @@ View StatusBar(const TerminalSnapshot& snapshot, const ColorScheme& colors) {
 
 [[huxerui::composable]]
 View SessionPane(TerminalSession session, TabId id, bool desktop) {
-  const auto focus = UseViewHandle();
-  const auto tasks = UseTaskScope();
-  Lifecycle([focus, tasks, desktop] {
-    if (desktop) tasks.Launch([focus]() -> Task<void> {
-      focus.RequestFocus();
-      co_return;
-    });
-    return [] {};
-  }, id);
   return Column{
-      Terminal(session).Key(id).With(Grow(), focus, Semantics{.identifier = "preview-terminal"}),
+      Terminal(session, {}, {.auto_focus = desktop})
+          .Key(id).With(Grow(), Semantics{.identifier = "preview-terminal"}),
       StatusBar(session.Snapshot(), UseTheme().colors),
   }.With(CrossAlign(CrossAxisAlignment::Stretch));
 }

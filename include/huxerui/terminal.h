@@ -222,6 +222,12 @@ struct TerminalStyle {
   std::optional<std::array<Color, 16>> ansi;
 };
 
+/// Interaction and focus options for the mounted terminal view.
+struct TerminalOptions {
+  bool auto_focus = false;          ///< Automatically requests focus after mount once no focus trap blocks it.
+  std::optional<ViewHandle> handle; ///< Optional external ViewHandle shared with the terminal view.
+};
+
 /// Typed events emitted by the mounted terminal.
 struct TerminalEvents {
   /// Reports the visible HTTP(S) link activated with Control-click or Command-click.
@@ -254,10 +260,12 @@ Task<TerminalResult<TerminalSession>> OpenTransportAsync(
 /// Declares one focusable terminal grid with inline keyboard and input-method support.
 /// @param session Retained session. At most one mounted Terminal may interact with it at a time.
 /// @param style Font, line height, and optional color overrides for the terminal view.
+/// @param options Focus and external ViewHandle options for the mounted view.
 /// @return A View that can be laid out and bound to a ViewHandle using ordinary modifiers.
+///         Pass an external ViewHandle through options.handle when combining it with options.auto_focus.
 /// @throws std::invalid_argument If style.line_height_scale is nonfinite or nonpositive.
 /// @throws std::logic_error If a second interactive view is mounted against the same session.
-View Terminal(TerminalSession session, TerminalStyle style = {});
+View Terminal(TerminalSession session, TerminalStyle style = {}, TerminalOptions options = {});
 
 /// Application hook retained for compatibility with the generated project.
 /// @param context Owning application context.
