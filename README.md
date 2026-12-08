@@ -22,8 +22,10 @@ completion.
 Use Enter to submit, Up and Down to recall commands, or Tab to complete an application
 command name. Use Ctrl+C to interrupt. The grid supports scrollback through the wheel,
 touch gestures, and Shift+Page Up/Down. Shift+End returns to the live screen. Use
-Ctrl+Shift+C or Command+C to copy and Ctrl+V or Command+V to paste. The preview
-binds Ctrl+Escape to return focus to its toolbar.
+Ctrl+Shift+C or Command+C to copy and Ctrl+Shift+V or Command+V to paste.
+Ctrl+V sends a control character to the shell or byte transport. In application
+command sessions, Ctrl+V also pastes. The preview binds Ctrl+Escape to return
+focus to its toolbar.
 
 The VT implementation uses libvterm. Command-line Unicode editing uses utf8proc. Both
 are fetched with pinned checksums, linked privately, and carry their original license

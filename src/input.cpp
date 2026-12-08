@@ -273,7 +273,6 @@ TextInputKeyResult Input::HandleTextKey(const KeyEvent& event) {
     session_->Interrupt();
     return handled;
   }
-  if (mods.control && event.key == Key::V) return unhandled;
   session_->viewport_top.reset();
   if (!session_->commands) {
     const auto key = TerminalKey(event.key);

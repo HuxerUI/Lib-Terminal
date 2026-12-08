@@ -82,6 +82,7 @@ void Commands() {
   auto fixture = std::make_shared<Fixture>();
   const auto app = TestApp(fixture, [weak_fixture = std::weak_ptr(fixture)] {
     const auto fixture = weak_fixture.lock();
+    fixture->clipboard = UseApplication().Clipboard();
     auto session = CreateCommandSession({
         .prompt = "$ ",
         .commands = {
@@ -106,7 +107,9 @@ void Commands() {
   terminal.Tap();
   const auto input = ui.ActiveTextInput();
   Check(input.has_value(), "Terminal must own the text-input session");
-  Commit(ui, "echo \"two words\" ''");
+  Check(fixture->clipboard->WriteText("echo \"two words\" ''"), "Seed command clipboard");
+  ui.PressKey(Key::V, {.control = true});
+  Wait(ui, [&] { return HasText(ui, "$ echo \"two words\" ''"); }, "Ctrl+V pastes in application command sessions");
   auto composed = ui.SendTextInput({input->session_id, {{
       .kind = TextInputCommandKind::UpdateComposition, .text = " \xE4\xB8\xAD",
   }}});
@@ -408,6 +411,47 @@ void SelectionDrag() {
   mouse_trace->closed = true;
 }
 
+void PasteShortcut() {
+  static constexpr std::array<std::string_view, 1> chunks{"ready\r\n"};
+  auto fixture = std::make_shared<Fixture>();
+  auto trace = std::make_shared<TransportTrace>();
+  trace->keep_open = true;
+  const auto app = TestApp(fixture, [weak = std::weak_ptr(fixture), trace] {
+    const auto fixture = weak.lock();
+    fixture->clipboard = UseApplication().Clipboard();
+    UseApplicationTaskScope().Launch([weak, trace]() -> Task<void> {
+      auto result = co_await OpenTransportAsync(std::make_unique<MemoryBackend>(trace, chunks));
+      if (auto fixture = weak.lock()) fixture->session = std::move(result).Value();
+    });
+  });
+  UiTest ui(app, {.viewport = {520, 320}});
+  Wait(ui, [&] { return HasText(ui, "ready"); }, "Render ready prompt for paste test");
+  ui.Find(UiSelector::Key("terminal")).Tap();
+  Check(fixture->clipboard->WriteText("pasted"), "Seed clipboard for paste test");
+
+  const auto joined_writes = [&] {
+    std::string out;
+    for (const auto& chunk : trace->writes) out += chunk;
+    return out;
+  };
+
+  ui.PressKey(Key::V, {.control = true});
+  Wait(ui, [&] { return joined_writes().find('\x16') != std::string::npos; },
+       "Ctrl+V forwards literal ^V (0x16) to the terminal backend");
+  Check(joined_writes().find("pasted") == std::string::npos, "Ctrl+V must not paste clipboard text");
+
+  trace->writes.clear();
+  ui.PressKey(Key::V, {.shift = true, .control = true});
+  Wait(ui, [&] { return joined_writes().find("pasted") != std::string::npos; },
+       "Ctrl+Shift+V pastes clipboard text");
+
+  trace->writes.clear();
+  ui.PressKey(Key::V, {.meta = true});
+  Wait(ui, [&] { return joined_writes().find("pasted") != std::string::npos; },
+       "Meta+V pastes clipboard text");
+  trace->closed = true;
+}
+
 #if defined(_WIN32) || defined(__linux__)
 void WaitForProcess(UiTest& ui, const std::function<bool()>& condition, const char* message) {
   const auto deadline = std::chrono::steady_clock::now() + 10s;
@@ -463,6 +507,7 @@ int main() {
     CopyScrollback();
     CursorVisibility();
     SelectionDrag();
+    PasteShortcut();
     try {
       Transport();
     } catch (const std::exception& error) {
