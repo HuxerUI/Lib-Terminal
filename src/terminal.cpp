@@ -170,7 +170,12 @@ Task<void> WriteLoop(std::weak_ptr<Session> weak, std::shared_ptr<TerminalBacken
 void StartWriter(Session& session) {
   if (!session.writing && session.backend && session.IsOpen()) {
     session.writing = true;
-    session.writer = session.tasks.Launch(WriteLoop(session.weak_from_this(), session.backend));
+    try {
+      session.writer = session.tasks.Launch(WriteLoop(session.weak_from_this(), session.backend));
+    } catch (const std::logic_error&) {
+      // Reconciliation can detach the input client while composition is active.
+      session.writing = false;
+    }
   }
 }
 

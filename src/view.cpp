@@ -1,9 +1,11 @@
 #include "input.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 #include <huxerui/clipboard.h>
 #include <huxerui/layout.h>
@@ -57,36 +59,69 @@ std::string CellText(const VTermScreenCell& cell) {
   return text;
 }
 
+struct ScopeBridge {
+  std::optional<TerminalPalette> palette;
+  std::optional<DialogHandle> dialog;
+  std::optional<TaskScope> tasks;
+  std::function<void()> on_theme_changed;
+};
+
 struct Surface {
   class Extension;
   std::shared_ptr<Session> session;
   Font font;
   float line_height_scale;
-  TerminalPalette palette;
-  ViewHandle focus;
+  std::optional<TerminalPalette> palette;
+  std::optional<ViewHandle> focus;
+  bool auto_focus;
   TaskScope tasks;
-  DialogHandle dialog;
+  std::optional<DialogHandle> dialog;
+  std::optional<EventEmitter> scope_events;
+  std::shared_ptr<ScopeBridge> bridge;
 };
 
 class Surface::Extension final : public NodeExtension, public TextSelectionClient {
 public:
-  Extension(ViewNode&, const Surface& spec)
+  Extension(ViewNode& node, const Surface& spec)
       : session_(spec.session), input_(std::make_shared<Input>(session_)), spec_(spec) {
+    BindBridge();
     Attach();
+    if (spec_.auto_focus && !node.IsFocused()) auto_focus_needed_ = true;
+    focus_sync_needed_ = true;
   }
 
-  ~Extension() override { Detach(); }
+  ~Extension() override {
+    UnbindBridge();
+    Detach(false);
+  }
 
-  void Update(ViewNode&, const Surface& spec) {
-    if (session_ != spec.session) {
-      Detach();
+  void Update(ViewNode& node, const Surface& spec) {
+    const bool session_changed = session_ != spec.session;
+    const bool auto_focus_enabled = !spec_.auto_focus && spec.auto_focus;
+    const bool focus_handle_changed = spec_.focus != spec.focus;
+    UnbindBridge();
+    if (session_changed) {
+      if (focused_) pending_focus_out_.push_back(session_);
+      Detach(true);
       session_ = spec.session;
       input_ = std::make_shared<Input>(session_);
+      spec_ = spec;
       Attach();
+    } else {
+      spec_ = spec;
     }
-    spec_ = spec;
+    BindBridge();
+    focus_sync_needed_ = true;
+    if (!spec_.auto_focus || node.IsFocused()) {
+      CancelAutoFocus();
+      auto_focus_needed_ = false;
+      if (node.IsFocused()) auto_focus_completed_ = true;
+    } else if (session_changed || auto_focus_enabled || (focus_handle_changed && !auto_focus_completed_)) {
+      auto_focus_needed_ = true;
+    }
     dirty_ = true;
     InvalidatePaint();
+    if (session_changed) InvalidateSemantics();
   }
 
   std::shared_ptr<TextInputClient> GetTextInputClient() noexcept override { return attached_ ? input_ : nullptr; }
@@ -94,19 +129,28 @@ public:
 
   PaintInvalidation PrepareGeometry(ViewNode& node, TextMeasurer& measurer) override {
     if (!attached_) return PaintInvalidation::None;
+    FlushPendingFocusOut();
+    if (std::exchange(focus_sync_needed_, false)) SyncFocus(node);
+    if (std::exchange(auto_focus_needed_, false) && spec_.auto_focus && !node.IsFocused()) {
+      ScheduleAutoFocus();
+    }
+    const auto palette = EffectivePalette();
     const auto bounds = node.ContentBounds();
     const auto text = measurer.MeasureText("MMMMMMMM", TextStyle{.font = spec_.font},
                                           std::numeric_limits<float>::infinity(), LayoutOptions);
     const float width = std::max(1.0F, text.size.width / 8);
     const float height = std::max(1.0F, text.size.height * spec_.line_height_scale);
-    if (!dirty_ && bounds_ == bounds && width_ == width && height_ == height) return PaintInvalidation::None;
+    if (!dirty_ && bounds_ == bounds && width_ == width && height_ == height &&
+        applied_palette_ && *applied_palette_ == palette) {
+      return PaintInvalidation::None;
+    }
     bounds_ = bounds;
     width_ = width;
     height_ = height;
     text_height_ = text.size.height;
-    if (!applied_palette_ || *applied_palette_ != spec_.palette) {
-      session_->SetPalette(spec_.palette);
-      applied_palette_ = spec_.palette;
+    if (!applied_palette_ || *applied_palette_ != palette) {
+      session_->SetPalette(palette);
+      applied_palette_ = palette;
     }
     if (bounds.width >= width && bounds.height >= height) {
       session_->requested_size = {
@@ -116,7 +160,7 @@ public:
       if (session_->requested_size != session_->snapshot.size && !resize_pending_) {
         resize_pending_ = true;
         std::weak_ptr<Session> weak = session_;
-        resize_task_ = spec_.tasks.Launch([this, weak]() -> Task<void> {
+        resize_task_ = EffectiveTasks().Launch([this, weak]() -> Task<void> {
           resize_pending_ = false;
           if (auto session = weak.lock()) session->Resize(session->requested_size);
           co_return;
@@ -130,8 +174,16 @@ public:
 
   void OnFocusChanged(ViewNode&, bool focused, bool) override {
     if (!attached_) return;
-    focused_ = focused;
-    session_->Focus(focused);
+    const bool show_keyboard = std::exchange(pending_show_keyboard_, false);
+    if (focused) {
+      CancelAutoFocus();
+      auto_focus_completed_ = true;
+    }
+    if (focused_ != focused) {
+      focused_ = focused;
+      session_->Focus(focused);
+    }
+    if (focused && show_keyboard) ShowKeyboard();
     Refresh();
   }
 
@@ -165,13 +217,14 @@ public:
 
   bool HitTest(ViewNode&, Point point) const override { return attached_ && bounds_.Contains(point); }
 
-  PointerResult OnPointer(ViewNode&, const PointerEvent& event) override {
+  PointerResult OnPointer(ViewNode& node, const PointerEvent& event) override {
     if (!attached_) return PointerResult::Ignored;
     const bool touch = event.device_kind == PointerDeviceKind::Touch;
     if (touch && event.type == PointerEventType::Down) last_mouse_.reset();
     if (event.type == PointerEventType::Down && (touch || event.changed_button == PointerButton::Primary)) {
       if (pointer_) return PointerResult::Ignored;
-      if (!touch) spec_.focus.RequestFocus();
+      pending_show_keyboard_ = false;
+      if (!touch && !node.IsFocused() && spec_.focus) spec_.focus->RequestFocus();
       pointer_ = event.pointer_id;
       down_ = event.position;
       touch_moved_ = false;
@@ -188,7 +241,8 @@ public:
         selection_.reset();
         if (event.modifiers.control || event.modifiers.meta) {
           if (const auto link = LinkAt(cell); !link.empty()) {
-            EmitEvent<TerminalEvents::LinkActivated>(link);
+            if (spec_.scope_events) spec_.scope_events->Emit<TerminalEvents::LinkActivated>(link);
+            else EmitEvent<TerminalEvents::LinkActivated>(link);
             pointer_.reset();
             if (had_selection) InvalidatePaint();
             return PointerResult::Handled;
@@ -227,12 +281,18 @@ public:
     }
     if (event.type == PointerEventType::Up || event.type == PointerEventType::Cancel) {
       pointer_.reset();
+      if (event.type == PointerEventType::Cancel) pending_show_keyboard_ = false;
       if (report_mouse_) {
         vterm_mouse_button(session_->terminal.get(), 1, false, detail::Modifiers(event.modifiers));
         report_mouse_ = false;
-      } else if (event.type == PointerEventType::Up && touch && !touch_moved_ && !touch_selected_) {
-        spec_.focus.RequestFocus();
-        ShowKeyboard();
+      } else if (event.type == PointerEventType::Up && touch && !touch_moved_ && !touch_selected_ &&
+                 bounds_.Contains(event.position)) {
+        if (node.IsFocused() || (spec_.focus && spec_.focus->RequestFocus())) {
+          pending_show_keyboard_ = false;
+          ShowKeyboard();
+        } else {
+          pending_show_keyboard_ = true;
+        }
       }
       return PointerResult::Handled;
     }
@@ -241,6 +301,7 @@ public:
 
   bool OnKey(ViewNode&, const KeyEvent& event) override {
     if (!attached_ || event.type != KeyEventType::Down) return false;
+    pending_show_keyboard_ = false;
     const auto mods = event.modifiers;
     if ((mods.meta || (mods.control && mods.shift)) && event.key == Key::C) {
       if (HasSelection()) Copy();
@@ -349,10 +410,11 @@ public:
                                  .toolbar_anchor = rect(std::max(first, CellPosition{Top(), 0}))};
   }
 
-  Color SelectionHandleColor() const noexcept override { return spec_.palette.cursor; }
+  Color SelectionHandleColor() const noexcept override { return EffectivePalette().cursor; }
 
   void PaintAboveContent(const ViewNode& node, PaintContext& paint) const override {
-    paint.DrawRect(node.Bounds(), spec_.palette.background);
+    const auto palette = EffectivePalette();
+    paint.DrawRect(node.Bounds(), palette.background);
     if (!attached_ || bounds_.width <= 0 || bounds_.height <= 0) return;
     paint.PushClip(bounds_);
     const auto top = Top();
@@ -364,14 +426,14 @@ public:
       for (int col = 0; col < visible_columns;) {
         const auto cell = session_->Cell(top + row, col);
         const int span = std::max(1, static_cast<int>(cell.width));
-        auto foreground = ColorFor(cell.fg, true);
-        auto background = ColorFor(cell.bg, false);
+        auto foreground = ColorFor(cell.fg, true, palette);
+        auto background = ColorFor(cell.bg, false, palette);
         if (cell.attrs.reverse) std::swap(foreground, background);
         const CellPosition start{top + row, col};
         const CellPosition end{top + row, col + span - 1};
-        if (HasSelection() && start <= last && end >= first) background = spec_.palette.selection;
+        if (HasSelection() && start <= last && end >= first) background = palette.selection;
         auto rect = Box(row, col, span);
-        if (background != spec_.palette.background) paint.DrawRect(rect, background);
+        if (background != palette.background) paint.DrawRect(rect, background);
         TextStyle style{.font = spec_.font, .foreground = foreground};
         if (cell.attrs.bold) style.font = style.font.WithWeight(FontWeight::Bold);
         if (cell.attrs.italic) style.font = style.font.WithSlant(FontSlant::Italic);
@@ -383,9 +445,9 @@ public:
     }
     for (const auto& glyph : draft_) {
       if (glyph.bounds.y < bounds_.y || glyph.bounds.y >= bounds_.y + bounds_.height) continue;
-      if (glyph.selected) paint.DrawRect(glyph.bounds, spec_.palette.selection);
+      if (glyph.selected) paint.DrawRect(glyph.bounds, palette.selection);
       Draw(paint, glyph.bounds, glyph.text,
-           {.font = spec_.font, .foreground = glyph.prompt ? spec_.palette.ansi[4] : spec_.palette.foreground,
+           {.font = spec_.font, .foreground = glyph.prompt ? palette.ansi[4] : palette.foreground,
             .decoration = glyph.underlined ? TextDecoration::Underline : TextDecoration::None});
     }
     if (node.IsFocused() && session_->IsOpen() && !session_->viewport_top && cursor_) {
@@ -396,7 +458,7 @@ public:
       } else if (session_->cursor_shape == VTERM_PROP_CURSORSHAPE_BAR_LEFT) {
         rect.width = 2;
       }
-      auto color = spec_.palette.cursor;
+      auto color = palette.cursor;
       if (session_->cursor_shape == VTERM_PROP_CURSORSHAPE_BLOCK) color.alpha = 0.65F;
       paint.DrawRect(rect, color);
     }
@@ -406,7 +468,7 @@ public:
       const auto extent = std::min(bounds_.height, std::max(12.0F, bounds_.height * ratio));
       const auto progress = static_cast<float>(top - session_->FirstRow()) /
           static_cast<float>(std::max<std::int64_t>(1, session_->ScreenRow() - session_->FirstRow()));
-      auto color = spec_.palette.cursor;
+      auto color = palette.cursor;
       color.alpha = 0.55F;
       paint.DrawRect({bounds_.x + bounds_.width - 3, bounds_.y + (bounds_.height - extent) * progress, 3, extent}, color);
     }
@@ -422,6 +484,31 @@ private:
     bool selected;
   };
 
+  void BindBridge() {
+    if (spec_.bridge) spec_.bridge->on_theme_changed = [this] { Refresh(); };
+  }
+
+  void UnbindBridge() {
+    if (spec_.bridge) spec_.bridge->on_theme_changed = {};
+  }
+
+  TerminalPalette EffectivePalette() const {
+    if (spec_.palette) return *spec_.palette;
+    if (spec_.bridge && spec_.bridge->palette) return *spec_.bridge->palette;
+    return ResolvePalette(ThemeSpec::Default(), {});
+  }
+
+  TaskScope EffectiveTasks() const {
+    if (spec_.bridge && spec_.bridge->tasks) return *spec_.bridge->tasks;
+    return spec_.tasks;
+  }
+
+  std::optional<DialogHandle> EffectiveDialog() const {
+    if (spec_.dialog) return spec_.dialog;
+    if (spec_.bridge && spec_.bridge->dialog) return spec_.bridge->dialog;
+    return std::nullopt;
+  }
+
   void Attach() {
     if (session_->update_view) throw std::logic_error("A terminal session already has an interactive view");
     attached_ = true;
@@ -429,14 +516,71 @@ private:
     session_->scroll_view = [this](const ScrollInputEvent& event) { return Wheel(event); };
   }
 
-  void Detach() {
+  void FlushPendingFocusOut() {
+    auto pending = std::exchange(pending_focus_out_, {});
+    for (const auto& previous : pending) {
+      if (previous && previous != session_) {
+        previous->Focus(false);
+      }
+    }
+  }
+
+  void SyncFocus(const ViewNode& node) {
+    const bool focused = node.IsFocused();
+    if (focused_ == focused) return;
+    focused_ = focused;
+    session_->Focus(focused_);
+    if (focused_) {
+      CancelAutoFocus();
+      auto_focus_needed_ = false;
+      auto_focus_completed_ = true;
+    }
+  }
+
+  void CancelAutoFocus() {
+    auto_focus_task_.Cancel();
+    auto_focus_pending_ = false;
+  }
+
+  void ScheduleAutoFocus() {
+    CancelAutoFocus();
+    if (!attached_ || !spec_.auto_focus || !spec_.focus) return;
+    auto_focus_pending_ = true;
+    auto_focus_completed_ = false;
+    const auto focus = *spec_.focus;
+    const std::weak_ptr<bool> weak_alive = alive_;
+    auto_focus_task_ = EffectiveTasks().Launch([this, weak_alive, focus]() -> Task<void> {
+      using namespace std::chrono_literals;
+      constexpr int kMaxAttempts = 50;
+      for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (weak_alive.expired() || !attached_ || !auto_focus_pending_) co_return;
+        if (focused_ || focus.RequestFocus(false)) {
+          auto_focus_pending_ = false;
+          auto_focus_completed_ = true;
+          co_return;
+        }
+        co_await Delay(16ms);
+      }
+      if (!weak_alive.expired()) {
+        auto_focus_pending_ = false;
+        auto_focus_completed_ = true;
+      }
+    });
+  }
+
+  void Detach(bool session_switch) {
     if (!std::exchange(attached_, false)) return;
     session_->update_view = {};
     session_->scroll_view = {};
-    if (focused_) session_->Focus(false);
-    input_->Detach();
+    if (focused_ && !session_switch) session_->Focus(false);
+    if (!session_switch) input_->Detach();
     selection_.reset();
     focused_ = false;
+    pending_show_keyboard_ = false;
+    CancelAutoFocus();
+    auto_focus_needed_ = false;
+    auto_focus_completed_ = false;
+    focus_sync_needed_ = false;
     resize_task_.Cancel();
     resize_pending_ = false;
     applied_palette_.reset();
@@ -497,22 +641,23 @@ private:
     auto clipboard = UseApplication().Clipboard();
     if (!clipboard) return;
     std::weak_ptr<Input> weak = input_;
-    const auto dialog = spec_.dialog;
+    const auto dialog = EffectiveDialog();
     const auto paste = [weak, dialog](std::string text) {
       if (text.size() > 64 * 1024 || weak.expired()) return;
       if (text.find_first_of("\r\n") == std::string::npos) {
         if (auto input = weak.lock()) input->Paste(std::move(text));
         return;
       }
+      if (!dialog) return;
       const auto clusters = detail::Clusters(text);
       if (!clusters) return;
       const auto end = std::ranges::upper_bound(*clusters, std::size_t{4096}, {}, &detail::Cluster::end);
       const auto preview = end == clusters->begin() ? std::string{} : text.substr(0, std::prev(end)->end);
-      dialog.Show("Paste multiple lines?", preview, "Paste", "Cancel", [weak, text = std::move(text)] {
+      dialog->Show("Paste multiple lines?", preview, "Paste", "Cancel", [weak, text = std::move(text)] {
         if (auto target = weak.lock()) target->Paste(text);
       });
     };
-    spec_.tasks.Launch([clipboard, paste]() -> Task<void> {
+    EffectiveTasks().Launch([clipboard, paste]() -> Task<void> {
       auto result = co_await clipboard->ReadTextAsync();
       if (result.Succeeded()) paste(std::move(result).Value());
     });
@@ -569,12 +714,12 @@ private:
     return text;
   }
 
-  Color ColorFor(VTermColor color, bool foreground) const {
+  Color ColorFor(VTermColor color, bool foreground, const TerminalPalette& palette) const {
     if ((foreground && VTERM_COLOR_IS_DEFAULT_FG(&color)) || (!foreground && VTERM_COLOR_IS_DEFAULT_BG(&color))) {
-      return foreground ? spec_.palette.foreground : spec_.palette.background;
+      return foreground ? palette.foreground : palette.background;
     }
-    if (VTERM_COLOR_IS_INDEXED(&color) && color.indexed.idx < spec_.palette.ansi.size()) {
-      return spec_.palette.ansi[color.indexed.idx];
+    if (VTERM_COLOR_IS_INDEXED(&color) && color.indexed.idx < palette.ansi.size()) {
+      return palette.ansi[color.indexed.idx];
     }
     vterm_screen_convert_color_to_rgb(session_->screen, &color);
     return Color::Rgb(color.rgb.red, color.rgb.green, color.rgb.blue);
@@ -651,6 +796,14 @@ private:
   bool attached_ = false;
   bool focused_ = false;
   bool dirty_ = true;
+  bool pending_show_keyboard_ = false;
+  bool focus_sync_needed_ = false;
+  bool auto_focus_needed_ = false;
+  bool auto_focus_pending_ = false;
+  bool auto_focus_completed_ = false;
+  std::vector<std::shared_ptr<Session>> pending_focus_out_;
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+  TaskHandle auto_focus_task_;
   TaskHandle resize_task_;
   bool resize_pending_ = false;
   int draft_shift_ = 0;
@@ -668,20 +821,8 @@ private:
   std::vector<Glyph> draft_;
 };
 
-} // namespace
-
-[[huxerui::composable]]
-View Terminal(TerminalSession session, TerminalStyle style) {
-  auto model = detail::Access::Model(session);
-  if (!model || !std::isfinite(style.line_height_scale) || style.line_height_scale <= 0) {
-    throw std::invalid_argument("Invalid Terminal view configuration");
-  }
-  model->CheckThread();
-  const auto palette = ResolvePalette(UseTheme(), style);
-  const auto focus = UseViewHandle();
-  return Canvas([](PaintContext&, Size) {})
-      .With(Focusable{}, focus, Padding(10.0F),
-            Surface{model, style.font, style.line_height_scale, palette, focus, UseTaskScope(), UseDialog()})
+View BindInput(View view, const std::shared_ptr<Session>& model) {
+  return std::move(view)
       .On<ViewEvents::KeyIntercept>([model](const KeyEvent& event) {
         const auto mods = event.modifiers;
         if (event.type != KeyEventType::Down || !mods.control || mods.shift || mods.meta || mods.alt ||
@@ -700,6 +841,45 @@ View Terminal(TerminalSession session, TerminalStyle style) {
       .On<ViewEvents::ScrollInput>([model](const ScrollInputEvent& event) {
         return model->scroll_view && model->scroll_view(event);
       });
+}
+
+} // namespace
+
+View Terminal(TerminalSession session, TerminalStyle style, TerminalOptions options) {
+  auto model = detail::Access::Model(session);
+  if (!model || !std::isfinite(style.line_height_scale) || style.line_height_scale <= 0) {
+    throw std::invalid_argument("Invalid Terminal view configuration");
+  }
+  model->CheckThread();
+  if (options.auto_focus && !options.handle) {
+    return Scope([model, style]() -> View {
+      const auto palette = ResolvePalette(UseTheme(), style);
+      const auto focus = UseViewHandle();
+      const auto scope_events = UseEvents();
+      return BindInput(Canvas([](PaintContext&, Size) {})
+          .With(Focusable{}, focus, Padding(10.0F),
+                Surface{model, style.font, style.line_height_scale, palette, focus, true, UseTaskScope(), UseDialog(),
+                        scope_events, {}}), model);
+    });
+  }
+
+  auto bridge = std::make_shared<ScopeBridge>();
+  auto view = BindInput(Scope([bridge, style]() -> View {
+    const auto palette = ResolvePalette(UseTheme(), style);
+    const auto dialog = UseDialog();
+    const auto tasks = UseTaskScope();
+    const bool palette_changed = !bridge->palette || *bridge->palette != palette;
+    bridge->palette = palette;
+    bridge->dialog = dialog;
+    bridge->tasks = tasks;
+    if (palette_changed && bridge->on_theme_changed) bridge->on_theme_changed();
+    return Canvas([](PaintContext&, Size) {});
+  })
+      .With(Focusable{}, Padding(10.0F),
+            Surface{model, style.font, style.line_height_scale, std::nullopt, options.handle, options.auto_focus,
+                    model->tasks, std::nullopt, std::nullopt, bridge}), model);
+  if (options.handle) view = std::move(view).With(*options.handle);
+  return view;
 }
 
 } // namespace huxerui::terminal

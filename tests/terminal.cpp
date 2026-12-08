@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -462,6 +463,246 @@ void PasteShortcut() {
   trace->closed = true;
 }
 
+std::string Written(const TransportTrace& trace) {
+  std::string output;
+  for (const auto& bytes : trace.writes) output += bytes;
+  return output;
+}
+
+struct FocusFixture {
+  State<std::optional<TerminalSession>> session;
+  State<bool> show_terminal;
+  TerminalStyle style;
+  TerminalOptions options;
+  bool bind_external_with_modifier = false;
+  bool pass_external_in_options = false;
+  std::optional<ViewHandle> captured_handle;
+  std::optional<DialogHandle> captured_dialog;
+  std::function<void()> start;
+};
+
+std::weak_ptr<FocusFixture> active_focus_fixture;
+
+[[huxerui::composable]]
+View FocusContent(const std::shared_ptr<FocusFixture>& fixture) {
+  const auto external_handle = UseViewHandle();
+  const auto dialog = UseDialog();
+  fixture->captured_handle = external_handle;
+  fixture->captured_dialog = dialog;
+  Lifecycle([fixture] {
+    fixture->start();
+    return [] {};
+  });
+  const bool show_terminal = fixture->show_terminal;
+  const std::optional<TerminalSession> current = fixture->session;
+  View body = Text("No terminal");
+  if (show_terminal && current) {
+    TerminalOptions opts = fixture->options;
+    if (fixture->pass_external_in_options) opts.handle = external_handle;
+    body = Terminal(*current, fixture->style, opts).Key("terminal").With(Grow());
+    if (fixture->bind_external_with_modifier) body = std::move(body).With(external_handle);
+  }
+  return Column{
+      Button("Other").Key("other"),
+      std::move(body).With(Grow()),
+  }.With(CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+View FocusRoot() { return FocusContent(active_focus_fixture.lock()); }
+
+Application FocusTestApp(std::shared_ptr<FocusFixture> fixture, std::function<void()> start) {
+  fixture->start = std::move(start);
+  return Application{
+      FocusRoot,
+      {.show_debug_overlay = false, .application_hooks = {[fixture](ApplicationContext&) {
+        fixture->session = State<std::optional<TerminalSession>>{std::optional<TerminalSession>{}};
+        fixture->show_terminal = State<bool>{true};
+        active_focus_fixture = fixture;
+      }}}
+  };
+}
+
+void FocusAndViewHandle() {
+  static constexpr std::array<std::string_view, 1> chunks_a{"\x1b[?1004hSESSION_A"};
+  static constexpr std::array<std::string_view, 1> chunks_b{"\x1b[?1004hSESSION_B"};
+  auto fixture = std::make_shared<FocusFixture>();
+  fixture->bind_external_with_modifier = true;
+  fixture->style.cursor = Color{0.125F, 0.375F, 0.625F, 1.0F};
+  auto trace_a = std::make_shared<TransportTrace>();
+  trace_a->keep_open = true;
+  auto trace_b = std::make_shared<TransportTrace>();
+  trace_b->keep_open = true;
+  auto session_b = std::make_shared<std::optional<TerminalSession>>();
+
+  const auto app = FocusTestApp(fixture, [weak = std::weak_ptr(fixture), trace_a, trace_b, session_b] {
+    UseApplicationTaskScope().Launch([weak, trace_a, trace_b, session_b]() -> Task<void> {
+      auto a = co_await OpenTransportAsync(std::make_unique<MemoryBackend>(trace_a, chunks_a));
+      auto b = co_await OpenTransportAsync(std::make_unique<MemoryBackend>(trace_b, chunks_b));
+      *session_b = std::move(b).Value();
+      if (auto fixture = weak.lock()) fixture->session = std::move(a).Value();
+    });
+  });
+
+  UiTest ui(app, {.viewport = {520, 320}});
+  Wait(ui, [&] { return HasText(ui, "SESSION_A") && session_b->has_value(); }, "Mount terminal with external ViewHandle");
+  const auto cursor_painted = [&] { return ui.CaptureSnapshot().ToString().find("red=0.125000") != std::string::npos; };
+  const auto terminal_node = [&] { return ui.Find(UiSelector::Key("terminal")).One(); };
+
+  Check(fixture->captured_handle.has_value(), "Capture external ViewHandle");
+  Check(fixture->captured_handle->RequestFocus(false), "External ViewHandle.RequestFocus must succeed");
+  ui.Pump();
+  Check(terminal_node().focused && cursor_painted(), "External ViewHandle focuses terminal and paints cursor");
+  Wait(ui, [&] { return Written(*trace_a).find("\x1b[I") != std::string::npos; }, "Focus-in reported to session A");
+
+  // Blur to another button, then regain focus with Mouse click despite external .With(ViewHandle).
+  ui.Find(UiSelector::Key("other")).Tap({.device_kind = PointerDeviceKind::Mouse});
+  Check(!terminal_node().focused && !cursor_painted(), "Terminal loses focus when another button is clicked");
+  const auto bounds = terminal_node().bounds;
+  const Point center{bounds.x + bounds.width * 0.5F, bounds.y + bounds.height * 0.5F};
+  ui.TapAt(center, {.device_kind = PointerDeviceKind::Mouse});
+  Check(terminal_node().focused && cursor_painted() && ui.ActiveTextInput().has_value(),
+        "Mouse click regains focus even when external ViewHandle is attached via .With()");
+
+  // Blur again, then regain focus with Touch tap despite external .With(ViewHandle).
+  ui.Find(UiSelector::Key("other")).Tap({.device_kind = PointerDeviceKind::Touch});
+  Check(!terminal_node().focused && !cursor_painted(), "Terminal loses focus on touch tap outside");
+  ui.TapAt(center, {.device_kind = PointerDeviceKind::Touch});
+  Check(terminal_node().focused && cursor_painted() && ui.ActiveTextInput().has_value(),
+        "Touch tap regains focus even when external ViewHandle is attached via .With()");
+
+  // Switch session on the same mounted focused node: must sync focus-out to A, focus-in to B, and paint cursor.
+  Wait(ui, [&] { return trace_b->chunks_read == 1; }, "Enable focus reporting on session B");
+  const std::optional<TerminalSession> retained_a = fixture->session;
+  trace_a->writes.clear();
+  trace_b->writes.clear();
+  fixture->session = *session_b;
+  ui.Pump();
+  Check(terminal_node().focused && HasText(ui, "SESSION_B") && cursor_painted(),
+        "Switching session while focused keeps focus and paints cursor");
+  Wait(ui, [&] { return Written(*trace_a).find("\x1b[O") != std::string::npos; }, "Detached session A receives focus-out");
+  Wait(ui, [&] { return Written(*trace_b).find("\x1b[I") != std::string::npos; }, "Attached session B receives focus-in");
+
+  // Clean up open backends.
+  trace_a->closed = true;
+  trace_b->closed = true;
+}
+
+void AutoFocusAfterModalExit() {
+  auto fixture = std::make_shared<FocusFixture>();
+  fixture->options.auto_focus = true;
+  fixture->pass_external_in_options = true;
+  fixture->style.cursor = Color{0.125F, 0.375F, 0.625F, 1.0F};
+  auto dialog_id = std::make_shared<LayerId>(0);
+
+  const auto app = FocusTestApp(fixture, [weak = std::weak_ptr(fixture)] {
+    if (auto fixture = weak.lock()) {
+      fixture->show_terminal = false;
+      fixture->session = CreateCommandSession({.prompt = "$ "}).Value();
+    }
+  });
+
+  UiTest ui(app, {.viewport = {520, 320}});
+  ui.Pump();
+  Check(fixture->captured_dialog.has_value(), "Capture DialogHandle");
+
+  // Open a modal dialog (which traps focus with an exit animation).
+  *dialog_id = fixture->captured_dialog->Show([](DialogContext context) {
+    return Column{
+        Text("Modal Content"),
+        Button("Close Modal").Key("close-modal").OnClick([context] { context.Dismiss(); }),
+    };
+  });
+  ui.PumpAndSettle();
+  Check(ui.Find(UiSelector::Key("close-modal")).Exists(), "Modal dialog is visible");
+
+  // Dismiss the dialog and immediately mount Terminal with auto_focus = true while the dialog exits.
+  Check(fixture->captured_dialog->Dismiss(*dialog_id), "Start dismissing modal dialog");
+  fixture->show_terminal = true;
+  ui.Pump();
+  Check(ui.Find(UiSelector::Key("terminal")).Exists(), "Terminal mounted while modal is exiting");
+
+  // Once the modal finishes its exit animation and releases trap_focus, auto_focus retries and acquires focus.
+  ui.PumpAndSettle();
+  const auto cursor_painted = [&] { return ui.CaptureSnapshot().ToString().find("red=0.125000") != std::string::npos; };
+  Check(ui.Find(UiSelector::Key("terminal")).One().focused && cursor_painted() && ui.ActiveTextInput().has_value(),
+        "Terminal auto_focus acquires focus after modal focus-trap exit animation completes");
+
+  // External handle passed via TerminalOptions::handle also works after blurring.
+  ui.Find(UiSelector::Key("other")).Tap({.device_kind = PointerDeviceKind::Mouse});
+  Check(!ui.Find(UiSelector::Key("terminal")).One().focused, "Blur terminal to another button");
+  Check(fixture->captured_handle->RequestFocus(false), "External handle in TerminalOptions::handle works");
+  ui.Pump();
+  Check(ui.Find(UiSelector::Key("terminal")).One().focused, "Terminal refocused via options.handle");
+
+  // Opening a NEW modal dialog later must NOT have its focus stolen by Terminal.
+  const LayerId second_dialog = fixture->captured_dialog->Show([](DialogContext context) {
+    return Column{
+        Text("Second Modal"),
+        Button("Stay Focused").Key("second-modal-btn").OnClick([context] { context.Dismiss(); }),
+    };
+  });
+  ui.PumpAndSettle();
+  Check(!ui.Find(UiSelector::Key("terminal")).One().focused, "Terminal does not steal focus from a newly opened modal");
+  Check(ui.Find(UiSelector::Key("second-modal-btn")).One().focused, "New modal retains focus");
+  (void)fixture->captured_dialog->Dismiss(second_dialog);
+  ui.PumpAndSettle();
+
+  // Mounting a Terminal with auto_focus without an explicit handle also retries past a closing modal.
+  fixture->show_terminal = false;
+  fixture->pass_external_in_options = false;
+  ui.Pump();
+  const LayerId third_dialog = fixture->captured_dialog->Show([](DialogContext context) {
+    return Button("Third Modal").Key("third-modal-btn").OnClick([context] { context.Dismiss(); });
+  });
+  ui.PumpAndSettle();
+  Check(fixture->captured_dialog->Dismiss(third_dialog), "Dismiss third modal");
+  fixture->show_terminal = true;
+  ui.PumpAndSettle();
+  Check(cursor_painted() && ui.ActiveTextInput().has_value(),
+        "Terminal auto_focus without explicit handle acquires focus after modal exit");
+
+  // Mounting a Terminal with auto_focus while a modal stays open settles cleanly without stealing focus.
+  fixture->show_terminal = false;
+  fixture->pass_external_in_options = true;
+  ui.Pump();
+  const LayerId persistent_dialog = fixture->captured_dialog->Show([](DialogContext context) {
+    return Button("Persistent Modal").Key("persistent-modal-btn").OnClick([context] { context.Dismiss(); });
+  });
+  ui.PumpAndSettle();
+  fixture->show_terminal = true;
+  ui.PumpAndSettle();
+  Check(!ui.Find(UiSelector::Key("terminal")).One().focused,
+        "Terminal auto_focus never steals focus from a persistent open modal");
+  Check(ui.Find(UiSelector::Key("persistent-modal-btn")).One().focused, "Persistent modal keeps focus");
+  (void)fixture->captured_dialog->Dismiss(persistent_dialog);
+  ui.PumpAndSettle();
+}
+
+void AutoFocusPasteShortcut() {
+  static constexpr std::array<std::string_view, 1> chunks{"ready"};
+  auto fixture = std::make_shared<FocusFixture>();
+  fixture->options.auto_focus = true;
+  auto trace = std::make_shared<TransportTrace>();
+  trace->keep_open = true;
+  auto clipboard = std::make_shared<std::shared_ptr<Clipboard>>();
+  const auto app = FocusTestApp(fixture, [weak = std::weak_ptr(fixture), trace, clipboard] {
+    *clipboard = UseApplication().Clipboard();
+    UseApplicationTaskScope().Launch([weak, trace]() -> Task<void> {
+      auto result = co_await OpenTransportAsync(std::make_unique<MemoryBackend>(trace, chunks));
+      if (auto model = weak.lock()) model->session = std::move(result).Value();
+    });
+  });
+  UiTest ui(app, {.viewport = {520, 320}});
+  Wait(ui, [&] { return HasText(ui, "ready") && ui.ActiveTextInput().has_value(); },
+       "Focus terminal automatically");
+  Check((*clipboard)->WriteText("pasted"), "Seed clipboard for auto-focus test");
+  ui.PressKey(Key::V, {.control = true});
+  Wait(ui, [&] { return Written(*trace).find('\x16') != std::string::npos; },
+       "Auto-focused terminal forwards Ctrl+V");
+  Check(Written(*trace).find("pasted") == std::string::npos, "Ctrl+V sends only terminal input");
+  trace->closed = true;
+}
+
 #ifdef _WIN32
 void WindowsCommandLineQuoting() {
   const std::array<std::wstring, 3> wsl{L"-d", L"Ubuntu", L"--exec"};
@@ -539,6 +780,13 @@ int main() {
     CursorVisibility();
     SelectionDrag();
     PasteShortcut();
+    try {
+      FocusAndViewHandle();
+      AutoFocusAfterModalExit();
+      AutoFocusPasteShortcut();
+    } catch (const std::exception& error) {
+      throw std::runtime_error(std::string("Terminal focus: ") + error.what());
+    }
 #ifdef _WIN32
     WindowsCommandLineQuoting();
 #endif

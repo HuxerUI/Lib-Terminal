@@ -2,7 +2,7 @@
 // HuxerUI's `strip_noncode()` misparses the `10'000` digit separator in include/huxerui/terminal.h:65
 // as a character literal, omitting public entities declared after TerminalSize.
 //
-// `import huxerui.terminal;` and including <huxerui/terminal.h> reach the same 25 public entities.
+// `import huxerui.terminal;` and including <huxerui/terminal.h> reach the same 26 public entities.
 
 module;
 
@@ -30,6 +30,7 @@ export namespace huxerui::terminal {
     using huxerui::terminal::TerminalEvents;
     using huxerui::terminal::TerminalExit;
     using huxerui::terminal::TerminalExitReason;
+    using huxerui::terminal::TerminalOptions;
     using huxerui::terminal::TerminalRead;
     using huxerui::terminal::TerminalResult;
     using huxerui::terminal::TerminalSession;
