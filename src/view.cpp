@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -148,6 +149,7 @@ public:
     width_ = width;
     height_ = height;
     text_height_ = text.size.height;
+    text_baseline_ = text.first_baseline;
     if (!applied_palette_ || *applied_palette_ != palette) {
       session_->SetPalette(palette);
       applied_palette_ = palette;
@@ -419,10 +421,16 @@ public:
     paint.PushClip(bounds_);
     const auto top = Top();
     const auto [first, last] = Ordered();
+    const bool has_selection = HasSelection();
     const int visible_columns = std::min(session_->snapshot.size.columns,
         static_cast<int>(std::min(1000.0F, std::ceil(bounds_.width / width_))));
+    std::vector<std::vector<std::size_t>> background_rows;
+    std::vector<BackgroundRun> backgrounds;
+    std::vector<TextRun> text_runs;
     for (int row = draft_shift_; row < session_->snapshot.size.rows && Box(row, 0).y < bounds_.y + bounds_.height;
          ++row) {
+      std::vector<BackgroundRun> runs;
+      const int visible_row = row - draft_shift_;
       for (int col = 0; col < visible_columns;) {
         const auto cell = session_->Cell(top + row, col);
         const int span = std::max(1, static_cast<int>(cell.width));
@@ -431,25 +439,68 @@ public:
         if (cell.attrs.reverse) std::swap(foreground, background);
         const CellPosition start{top + row, col};
         const CellPosition end{top + row, col + span - 1};
-        if (HasSelection() && start <= last && end >= first) background = palette.selection;
-        auto rect = Box(row, col, span);
-        if (background != palette.background) paint.DrawRect(rect, background);
+        if (has_selection && start <= last && end >= first) background = palette.selection;
+        if (background != palette.background) {
+          if (!runs.empty() && runs.back().last_column == col && runs.back().color == background) {
+            runs.back().last_column += span;
+          } else {
+            runs.push_back({visible_row, visible_row + 1, col, col + span, background});
+          }
+        }
         TextStyle style{.font = spec_.font, .foreground = foreground};
         if (cell.attrs.bold) style.font = style.font.WithWeight(FontWeight::Bold);
         if (cell.attrs.italic) style.font = style.font.WithSlant(FontSlant::Italic);
         if (cell.attrs.underline) style.decoration = style.decoration | TextDecoration::Underline;
         if (cell.attrs.strike) style.decoration = style.decoration | TextDecoration::StrikeThrough;
-        Draw(paint, rect, CellText(cell), style);
+        auto text = CellText(cell);
+        if (text.empty() && !cell.attrs.conceal && cell.chars[0] != Continuation &&
+            style.decoration != TextDecoration::None) {
+          text.assign(static_cast<std::size_t>(span), ' ');
+        }
+        AddTextRun(text_runs, Box(row, col, span), std::move(text), std::move(style));
         col += span;
       }
+      const auto previous = background_rows.empty() ? std::span<const std::size_t>{}
+                                                   : std::span<const std::size_t>(background_rows.back());
+      std::vector<std::size_t> current;
+      current.reserve(runs.size());
+      auto adjacent = previous.begin();
+      for (const auto& run : runs) {
+        while (adjacent != previous.end() && backgrounds[*adjacent].first_column < run.first_column) ++adjacent;
+        if (adjacent != previous.end()) {
+          auto& above = backgrounds[*adjacent];
+          if (above.first_column == run.first_column && above.last_column == run.last_column &&
+              above.color == run.color) {
+            above.last_row = run.last_row;
+            current.push_back(*adjacent);
+            continue;
+          }
+        }
+        current.push_back(backgrounds.size());
+        backgrounds.push_back(run);
+      }
+      background_rows.push_back(std::move(current));
     }
+    DrawBackgrounds(paint, backgrounds, background_rows);
+
+    std::optional<Rect> draft_selection;
     for (const auto& glyph : draft_) {
       if (glyph.bounds.y < bounds_.y || glyph.bounds.y >= bounds_.y + bounds_.height) continue;
-      if (glyph.selected) paint.DrawRect(glyph.bounds, palette.selection);
-      Draw(paint, glyph.bounds, glyph.text,
-           {.font = spec_.font, .foreground = glyph.prompt ? palette.ansi[4] : palette.foreground,
-            .decoration = glyph.underlined ? TextDecoration::Underline : TextDecoration::None});
+      if (draft_selection && (!glyph.selected || draft_selection->y != glyph.bounds.y ||
+          std::abs(draft_selection->x + draft_selection->width - glyph.bounds.x) > 0.001F)) {
+        paint.DrawRect(*draft_selection, palette.selection);
+        draft_selection.reset();
+      }
+      if (glyph.selected) {
+        if (draft_selection) draft_selection->width = glyph.bounds.x + glyph.bounds.width - draft_selection->x;
+        else draft_selection = glyph.bounds;
+      }
+      AddTextRun(text_runs, glyph.bounds, glyph.text,
+                 {.font = spec_.font, .foreground = glyph.prompt ? palette.ansi[4] : palette.foreground,
+                  .decoration = glyph.underlined ? TextDecoration::Underline : TextDecoration::None});
     }
+    if (draft_selection) paint.DrawRect(*draft_selection, palette.selection);
+    paint.DrawTextRuns(std::move(text_runs));
     if (node.IsFocused() && session_->IsOpen() && !session_->viewport_top && cursor_) {
       auto rect = *cursor_;
       if (session_->cursor_shape == VTERM_PROP_CURSORSHAPE_UNDERLINE) {
@@ -476,6 +527,14 @@ public:
   }
 
 private:
+  struct BackgroundRun {
+    int first_row;
+    int last_row;
+    int first_column;
+    int last_column;
+    Color color;
+  };
+
   struct Glyph {
     Rect bounds;
     std::string text;
@@ -725,13 +784,59 @@ private:
     return Color::Rgb(color.rgb.red, color.rgb.green, color.rgb.blue);
   }
 
-  void Draw(PaintContext& paint, Rect rect, std::string text, const TextStyle& style) const {
-    if (text.empty() || text == " ") return;
-    paint.PushClip(rect);
-    rect.y += std::max(0.0F, (height_ - text_height_) / 2);
-    rect.width += width_;
-    paint.DrawText(rect, std::move(text), style, LayoutOptions);
-    paint.PopClip();
+  void AddTextRun(std::vector<TextRun>& runs, Rect rect, std::string text, TextStyle style) const {
+    if (text.empty() || (text == " " && style.decoration == TextDecoration::None)) return;
+    const Point baseline{rect.x, rect.y + std::max(0.0F, (height_ - text_height_) / 2) + text_baseline_};
+    // Glyph ink can extend beyond its cell. Each baseline still starts at the cell's own column.
+    const Rect ink_bounds{rect.x - width_, rect.y - text_height_, rect.width + 2 * width_,
+                          rect.height + 2 * text_height_};
+    runs.push_back({ink_bounds, baseline, std::move(text), std::move(style), LayoutOptions.shaping});
+  }
+
+  void DrawBackgrounds(PaintContext& paint, const std::vector<BackgroundRun>& runs,
+                       const std::vector<std::vector<std::size_t>>& rows) const {
+    const auto x = [this](int column) { return std::round(bounds_.x + column * width_); };
+    const auto y = [this](int row) { return std::round(bounds_.y + row * height_); };
+    const auto first_at = [&](int row, int column) {
+      return std::ranges::upper_bound(rows[row], column, {}, [&](std::size_t index) {
+        return runs[index].last_column;
+      });
+    };
+    for (std::size_t index = 0; index < runs.size(); ++index) {
+      const auto& run = runs[index];
+      const float left = x(run.first_column);
+      const float top = y(run.first_row);
+      const float edge = x(run.last_column);
+      float right = edge;
+      float bottom = y(run.last_row);
+      // Overlap only where a later opaque rectangle covers the edge. Translucent selection blends once.
+      if (run.color.alpha == 1.0F) {
+        bool covered = true;
+        for (int row = run.first_row; covered && row < run.last_row; ++row) {
+          const auto next = first_at(row, run.last_column);
+          covered = next != rows[row].end() && *next > index && runs[*next].first_column == run.last_column &&
+              runs[*next].color.alpha == 1.0F;
+        }
+        if (covered) right += 1.0F;
+        if (run.last_row < static_cast<int>(rows.size())) {
+          int column = run.first_column;
+          const auto& below = rows[run.last_row];
+          for (auto next = first_at(run.last_row, column); next != below.end() && column < run.last_column; ++next) {
+            const auto& neighbor = runs[*next];
+            if (*next <= index || neighbor.first_column > column || neighbor.color.alpha != 1.0F) break;
+            column = neighbor.last_column;
+          }
+          if (column >= run.last_column) {
+            if (right == edge) {
+              bottom += 1.0F;
+            } else {
+              paint.DrawRect({left, bottom - 0.5F, edge - left, 1.5F}, run.color);
+            }
+          }
+        }
+      }
+      paint.DrawRect({left, top, right - left, bottom - top}, run.color);
+    }
   }
 
   void BuildDraft() {
@@ -793,6 +898,7 @@ private:
   float width_ = 1;
   float height_ = 1;
   float text_height_ = 1;
+  float text_baseline_ = 1;
   bool attached_ = false;
   bool focused_ = false;
   bool dirty_ = true;

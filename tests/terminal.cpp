@@ -703,6 +703,46 @@ void AutoFocusPasteShortcut() {
   trace->closed = true;
 }
 
+void BatchedPaint() {
+  static constexpr std::array<std::string_view, 1> chunks{
+      "\x1b[44mffi\x1b[42m\xE4\xB8\xAD\x1b[0m\r\n"
+      "\x1b[41mABC\x1b[0m\r\n"
+      "\x1b[41mDEF\x1b[0m",
+  };
+  auto fixture = std::make_shared<Fixture>();
+  std::array<Color, 16> ansi{};
+  ansi[4] = {0.125F, 0.25F, 0.5F, 1.0F};
+  ansi[2] = {0.25F, 0.625F, 0.375F, 1.0F};
+  ansi[1] = {0.75F, 0.125F, 0.25F, 1.0F};
+  fixture->style.ansi = ansi;
+  auto trace = std::make_shared<TransportTrace>();
+  const auto app = TestApp(fixture, [weak = std::weak_ptr(fixture), trace] {
+    UseApplicationTaskScope().Launch([weak, trace]() -> Task<void> {
+      auto result = co_await OpenTransportAsync(std::make_unique<MemoryBackend>(trace, chunks));
+      if (auto fixture = weak.lock()) fixture->session = std::move(result).Value();
+    });
+  });
+  UiTest ui(app, {.viewport = {520, 320}});
+  Wait(ui, [&] { return HasText(ui, "DEF"); }, "Render wide text and adjacent background blocks");
+  const auto paint = ui.CaptureSnapshot().ToString();
+  const auto viewport_clip = paint.find("push-clip");
+  Check(viewport_clip != std::string::npos && paint.find("push-clip", viewport_clip + 1) == std::string::npos,
+        "Terminal paints with a single viewport clip");
+  const auto batch = paint.find("text-runs");
+  Check(batch != std::string::npos && paint.find("text-runs", batch + 1) == std::string::npos,
+        "Terminal records text in one batch");
+  const std::string_view runs(paint.data() + batch, paint.size() - batch);
+  const auto first_f = runs.find("text=\"f\"");
+  const auto second_f = runs.find("text=\"f\"", first_f + 1);
+  Check(first_f != std::string_view::npos && second_f != std::string_view::npos &&
+      runs.find("text=\"i\"", second_f) != std::string_view::npos &&
+      runs.find("text=\"\xE4\xB8\xAD\"", second_f) != std::string_view::npos,
+      "Batch keeps separate grid origins for ligature candidates and wide glyphs");
+  const auto red = paint.find("red=0.750000");
+  Check(red != std::string::npos && red < batch && paint.find("red=0.750000", red + 1) == std::string::npos,
+        "Adjacent same-color rows use one background rectangle below all text");
+}
+
 #ifdef _WIN32
 void WindowsCommandLineQuoting() {
   const std::array<std::wstring, 3> wsl{L"-d", L"Ubuntu", L"--exec"};
@@ -780,6 +820,7 @@ int main() {
     CursorVisibility();
     SelectionDrag();
     PasteShortcut();
+    BatchedPaint();
     try {
       FocusAndViewHandle();
       AutoFocusAfterModalExit();
