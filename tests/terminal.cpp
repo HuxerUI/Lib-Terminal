@@ -215,8 +215,10 @@ void CopyScrollback() {
 
 struct TransportTrace {
   std::vector<TerminalSize> sizes;
+  std::vector<std::string> writes;
   std::size_t chunks_read = 0;
   bool closed = false;
+  bool keep_open = false;
 };
 
 class MemoryBackend final : public TerminalBackend {
@@ -226,6 +228,9 @@ public:
 
   Task<TerminalResult<TerminalRead>> ReadAsync(std::size_t maximum_bytes) override {
     co_await Delay(25ms);
+    while (!trace_->closed && trace_->keep_open && trace_->chunks_read == chunks_.size()) {
+      co_await Delay(25ms);
+    }
     if (trace_->closed) {
       co_return TerminalResult<TerminalRead>::Failure({TerminalErrorCode::Closed, "Closed"});
     }
@@ -239,7 +244,10 @@ public:
     co_return TerminalResult<TerminalRead>::Success(std::move(bytes));
   }
 
-  Task<TerminalResult<void>> WriteAsync(Bytes) override { co_return TerminalResult<void>::Success(); }
+  Task<TerminalResult<void>> WriteAsync(Bytes bytes) override {
+    trace_->writes.emplace_back(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    co_return TerminalResult<void>::Success();
+  }
 
   Task<TerminalResult<void>> ResizeAsync(TerminalSize size) override {
     trace_->sizes.push_back(size);
@@ -312,6 +320,94 @@ void CursorVisibility() {
   Check(cursor_painted(), "Restore the cursor without moving it");
 }
 
+void SelectionDrag() {
+  static constexpr std::array<std::string_view, 1> chunks{"alpha beta gamma\r\n"};
+  auto fixture = std::make_shared<Fixture>();
+  auto trace = std::make_shared<TransportTrace>();
+  trace->keep_open = true;
+  const auto app = TestApp(fixture, [weak = std::weak_ptr(fixture), trace] {
+    const auto fixture = weak.lock();
+    fixture->clipboard = UseApplication().Clipboard();
+    UseApplicationTaskScope().Launch([weak, trace]() -> Task<void> {
+      auto result = co_await OpenTransportAsync(std::make_unique<MemoryBackend>(trace, chunks));
+      if (auto fixture = weak.lock()) fixture->session = std::move(result).Value();
+    });
+  });
+  UiTest ui(app, {.viewport = {520, 320}});
+  Wait(ui, [&] { return HasText(ui, "alpha beta gamma"); }, "Render selectable text");
+  const auto row = ui.FindSemantics(UiSemanticSelector::Label("alpha beta gamma")).One().bounds;
+  const auto cols = fixture->session->value().Snapshot().size.columns;
+  const float cell_width = row.width / static_cast<float>(cols);
+  const float y = row.y + row.height / 2;
+
+  const Point start{row.x + cell_width * 6.2F, y};
+  ui.SendPointer({.type = PointerEventType::Down, .pointer_id = 1, .position = start,
+                  .device_kind = PointerDeviceKind::Mouse, .changed_button = PointerButton::Primary,
+                  .pressed_buttons = PointerButton::Primary});
+  ui.Pump();
+  const auto before = ui.CaptureSnapshot();
+  for (int i = 1; i <= 3; ++i) {
+    ui.SendPointer({.type = PointerEventType::Move, .pointer_id = 1,
+                    .position = {start.x + static_cast<float>(i) * 0.15F * cell_width, y},
+                    .device_kind = PointerDeviceKind::Mouse, .pressed_buttons = PointerButton::Primary});
+    ui.Pump();
+  }
+  Check(ui.CaptureSnapshot() == before, "Sub-cell drag movement does not alter selection paint");
+
+  ui.SendPointer({.type = PointerEventType::Move, .pointer_id = 1, .position = {row.x + cell_width * 9.5F, y},
+                  .device_kind = PointerDeviceKind::Mouse, .pressed_buttons = PointerButton::Primary});
+  ui.Pump();
+  ui.SendPointer({.type = PointerEventType::Up, .pointer_id = 1, .position = {row.x + cell_width * 9.5F, y},
+                  .device_kind = PointerDeviceKind::Mouse, .changed_button = PointerButton::Primary,
+                  .pressed_buttons = PointerButton::None});
+  ui.Pump();
+  Check(ui.CaptureSnapshot() != before, "Cross-cell drag highlights the selected range");
+  Check(fixture->clipboard->WriteText("sentinel"), "Seed clipboard before drag copy");
+  ui.PressKey(Key::C, {.shift = true, .control = true});
+  Check(fixture->clipboard->ReadText() == "beta", "Copy returns the dragged cell range");
+
+  static constexpr std::array<std::string_view, 1> mouse_chunks{"\x1b[?1002hready\r\n"};
+  auto mouse_fixture = std::make_shared<Fixture>();
+  auto mouse_trace = std::make_shared<TransportTrace>();
+  mouse_trace->keep_open = true;
+  const auto mouse_app = TestApp(mouse_fixture, [weak = std::weak_ptr(mouse_fixture), mouse_trace] {
+    UseApplicationTaskScope().Launch([weak, mouse_trace]() -> Task<void> {
+      auto result = co_await OpenTransportAsync(std::make_unique<MemoryBackend>(mouse_trace, mouse_chunks));
+      if (auto fixture = weak.lock()) fixture->session = std::move(result).Value();
+    });
+  });
+  UiTest mouse_ui(mouse_app, {.viewport = {520, 320}});
+  Wait(mouse_ui, [&] { return HasText(mouse_ui, "ready"); }, "Enable button-event mouse reporting");
+  const auto mrow = mouse_ui.FindSemantics(UiSemanticSelector::Label("ready")).One().bounds;
+  const float mcell = mrow.width / static_cast<float>(mouse_fixture->session->value().Snapshot().size.columns);
+  const Point mstart{mrow.x + mcell * 1.2F, mrow.y + mrow.height / 2};
+  mouse_ui.SendPointer({.type = PointerEventType::Down, .pointer_id = 2, .position = mstart,
+                        .device_kind = PointerDeviceKind::Mouse, .changed_button = PointerButton::Primary,
+                        .pressed_buttons = PointerButton::Primary});
+  mouse_ui.Pump(30ms);
+  const auto writes_after_down = mouse_trace->writes.size();
+  Check(writes_after_down >= 1, "Mouse down reports press to backend");
+  for (int i = 1; i <= 3; ++i) {
+    mouse_ui.SendPointer({.type = PointerEventType::Move, .pointer_id = 2,
+                          .position = {mstart.x + static_cast<float>(i) * 0.1F * mcell, mstart.y},
+                          .device_kind = PointerDeviceKind::Mouse, .pressed_buttons = PointerButton::Primary});
+    mouse_ui.Pump(10ms);
+  }
+  Check(mouse_trace->writes.size() == writes_after_down, "Sub-cell drag does not emit duplicate mouse reports");
+  mouse_ui.SendPointer({.type = PointerEventType::Move, .pointer_id = 2,
+                        .position = {mrow.x + mcell * 2.5F, mstart.y},
+                        .device_kind = PointerDeviceKind::Mouse, .pressed_buttons = PointerButton::Primary});
+  Wait(mouse_ui, [&] { return mouse_trace->writes.size() > writes_after_down; },
+       "Moving into a new cell reports mouse motion");
+  mouse_ui.SendPointer({.type = PointerEventType::Up, .pointer_id = 2,
+                        .position = {mrow.x + mcell * 2.5F, mstart.y},
+                        .device_kind = PointerDeviceKind::Mouse, .changed_button = PointerButton::Primary,
+                        .pressed_buttons = PointerButton::None});
+  mouse_ui.Pump();
+  trace->closed = true;
+  mouse_trace->closed = true;
+}
+
 #if defined(_WIN32) || defined(__linux__)
 void WaitForProcess(UiTest& ui, const std::function<bool()>& condition, const char* message) {
   const auto deadline = std::chrono::steady_clock::now() + 10s;
@@ -366,6 +462,7 @@ int main() {
     }
     CopyScrollback();
     CursorVisibility();
+    SelectionDrag();
     try {
       Transport();
     } catch (const std::exception& error) {
