@@ -112,7 +112,7 @@ void AddShell(State<WindowTabs> tabs, TaskScope tasks, ShellProfile shell) {
     WindowTabs updated = tabs;
     const auto tab = std::ranges::find(updated.tabs, id, &Tab::id);
     if (tab == updated.tabs.end()) {
-      if (result.Succeeded()) (void)co_await result.Value().CloseAsync();
+      if (result.Succeeded()) (void)co_await result->CloseAsync();
       co_return;
     }
     SetSession(*tab, std::move(result));
