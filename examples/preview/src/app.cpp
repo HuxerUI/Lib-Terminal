@@ -53,14 +53,14 @@ TerminalResult<TerminalSession> OpenCommands() {
   return CreateCommandSession({
       .prompt = "workspace \xE2\x9D\xAF ",
       .commands = {
-          {.name = "status", .help = "Check the workspace",
+          {.name = "status", .help = "Check workspace readiness",
            .handler = [](TerminalCommandContext context) -> Task<int> {
              if (!(co_await context.output.WriteAsync("Checking workspace...\n")).Succeeded()) co_return 1;
              co_await Delay(700ms);
              if (context.stop_token.stop_requested()) co_return 1;
              co_return (co_await context.output.WriteAsync("Workspace ready\n")).Succeeded() ? 0 : 1;
            }},
-          {.name = "echo", .help = "Print arguments",
+          {.name = "echo", .help = "Print a message",
            .handler = [](TerminalCommandContext context) -> Task<int> {
              std::string line;
              for (const auto& argument : context.arguments) {
@@ -184,7 +184,11 @@ View StatusBar(const TerminalSnapshot& snapshot, const ColorScheme& colors) {
 [[huxerui::composable]]
 View SessionPane(TerminalSession session, TabId id, bool desktop) {
   return Column{
-      Terminal(session, {}, {.auto_focus = desktop})
+      Terminal(session, {.font = Font::Monospace(16.0F),
+                         .foreground = Color::Rgb(221, 231, 248),
+                         .background = Color::Rgb(16, 22, 36),
+                         .cursor = Color::Rgb(87, 230, 198),
+                         .selection = Color::Rgb(48, 76, 112)}, {.auto_focus = desktop})
           .Key(id).With(Grow(), Semantics{.identifier = "preview-terminal"}),
       StatusBar(session.Snapshot(), UseTheme().colors),
   }.With(CrossAlign(CrossAxisAlignment::Stretch));
@@ -234,12 +238,16 @@ View Preview() {
   const float tab_height = desktop ? 32.0F : 40.0F;
   ThemeDefinition toolbar_style;
   auto button_style = UseEnvironment<ButtonStyle>();
-  button_style.background = Color::Transparent();
+  auto& surface = [](auto& style) -> auto& {
+    if constexpr (requires { style.normal; }) return style.normal;
+    else return style;
+  }(button_style);
+  surface.background = Color::Transparent();
   button_style.label_style = {Font::System(13.0F).WithWeight(FontWeight::Medium), colors.on_surface};
   button_style.padding = EdgeInsets{.left = 10.0F};
   button_style.minimum_width = 0.0F;
   button_style.minimum_height = tab_height;
-  button_style.corner_radii = CornerRadii{7.0F};
+  surface.corner_radii = CornerRadii{7.0F};
   toolbar_style.Set(button_style);
   auto icon_style = UseEnvironment<IconButtonStyle>();
   icon_style.icon_size = 16.0F;
@@ -251,8 +259,8 @@ View Preview() {
       ScrollView(Row(std::move(tab_views)).With(Spacing(4.0F), Semantics{.role = SemanticRole::TabList}))
           .ScrollAxis(Axis::Horizontal).With(Grow(), ScrollBar{}),
       IconButton(app::images::add, "New session").With(add_anchor, Tooltip("New session")).OnClick(show_menu),
-  }.With(Grow(), Padding(EdgeInsets::Symmetric(8.0F, 4.0F)), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center));
-  View toolbar = desktop ? View(WindowTitleBar{std::move(toolbar_content)}) : View(std::move(toolbar_content));
+  }.With(Padding(EdgeInsets::Symmetric(8.0F, 4.0F)), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center));
+  View toolbar = desktop ? View(WindowTitleBar{std::move(toolbar_content).With(Grow())}) : View(std::move(toolbar_content));
 
   View content = active && active->session
       ? SessionPane(*active->session, active->id, desktop)
@@ -274,7 +282,13 @@ View Preview() {
 
 } // namespace
 
-View App() { return MaterialTheme{Preview()}; }
+View App() {
+  auto theme = MaterialDarkThemeSpec();
+  theme.colors.surface_container = Color::Rgb(25, 34, 52);
+  theme.colors.surface_container_highest = Color::Rgb(44, 59, 83);
+  theme.colors.primary = Color::Rgb(87, 230, 198);
+  return MaterialTheme(theme, Scope([] { return Preview(); }));
+}
 
 const Application application{
     App,

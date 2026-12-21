@@ -4,6 +4,13 @@ Lib-Terminal embeds an interactive character-grid terminal in a HuxerUI applicat
 your application with CMake target `HuxerUI::Terminal` and include
 `<huxerui/terminal.h>`.
 
+## Showcase
+
+![An interactive terminal lists commands, completes status from st and echoes a greeting.](docs/showcase/command-session.webp)
+
+Run `help` in the [preview](examples/preview), type `st` and press **Tab** to complete `status`.
+The status bar tracks the running command. Once the prompt returns, try `echo Hello, HuxerUI!`.
+
 | Session | Availability | Factory |
 | --- | --- | --- |
 | Registered application commands | Windows, macOS, Linux, Android, iOS, Web | `CreateCommandSession` |
