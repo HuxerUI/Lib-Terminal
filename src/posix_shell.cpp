@@ -152,7 +152,7 @@ private:
 std::vector<std::string> ExecutablePaths(std::string executable, const std::map<std::string, std::string>& environment) {
   if (executable.find('/') != std::string::npos) return {std::move(executable)};
   const auto path = environment.find("PATH");
-  std::string_view directories = path == environment.end() ? "/usr/bin:/bin" : path->second;
+  std::string_view directories = path == environment.end() ? std::string_view("/usr/bin:/bin") : std::string_view(path->second);
   std::vector<std::string> candidates;
   for (;;) {
     const auto end = directories.find(':');

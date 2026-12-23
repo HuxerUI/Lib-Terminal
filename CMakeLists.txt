@@ -10,6 +10,13 @@ endif ()
 
 project(terminal VERSION 0.1.0 LANGUAGES NONE)
 
+if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    option(HUXERUI_TERMINAL_BUILD_TESTS "Build Terminal session and UI tests" OFF)
+    if (HUXERUI_TERMINAL_BUILD_TESTS AND NOT TARGET HuxerUI::testing)
+        set(HUXERUI_BUILD_TESTING_LIBRARY ON CACHE BOOL "" FORCE)
+    endif ()
+endif ()
+
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
 
 file(GLOB_RECURSE LIBRARY_SOURCE_FILES CONFIGURE_DEPENDS
@@ -119,6 +126,14 @@ add_library(huxerui_terminal_dependencies OBJECT
 )
 set_target_properties(huxerui_terminal_dependencies PROPERTIES
         C_STANDARD 11 C_STANDARD_REQUIRED YES POSITION_INDEPENDENT_CODE YES)
+if (WIN32 AND MSVC)
+    get_target_property(HUXERUI_TERMINAL_MSVC_RUNTIME huxerui_terminal MSVC_RUNTIME_LIBRARY)
+    if (HUXERUI_TERMINAL_MSVC_RUNTIME AND NOT HUXERUI_TERMINAL_MSVC_RUNTIME MATCHES "-NOTFOUND$")
+        set_target_properties(huxerui_terminal_dependencies PROPERTIES
+                MSVC_RUNTIME_LIBRARY "${HUXERUI_TERMINAL_MSVC_RUNTIME}"
+        )
+    endif ()
+endif ()
 target_include_directories(huxerui_terminal_dependencies PRIVATE
         "${terminal_vterm_patched_dir}" "${terminal_vterm_SOURCE_DIR}/include" "${terminal_vterm_SOURCE_DIR}/src")
 target_compile_definitions(huxerui_terminal_dependencies PRIVATE UTF8PROC_STATIC)
@@ -136,11 +151,26 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif ()
 
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    option(HUXERUI_TERMINAL_BUILD_TESTS "Build Terminal session and UI tests" OFF)
     if (HUXERUI_TERMINAL_BUILD_TESTS)
-        find_package(HuxerUI CONFIG REQUIRED COMPONENTS static testing)
+        if (NOT TARGET HuxerUI::testing)
+            if (HUXERUI_HOME)
+                find_package(HuxerUI CONFIG REQUIRED COMPONENTS static testing
+                        PATHS "${HUXERUI_HOME}"
+                        NO_DEFAULT_PATH
+                        NO_CMAKE_FIND_ROOT_PATH
+                )
+            else ()
+                find_package(HuxerUI CONFIG REQUIRED COMPONENTS static testing)
+            endif ()
+        endif ()
         enable_testing()
         add_executable(terminal_tests tests/terminal.cpp)
+        if (WIN32 AND MSVC AND HUXERUI_TERMINAL_MSVC_RUNTIME
+                AND NOT HUXERUI_TERMINAL_MSVC_RUNTIME MATCHES "-NOTFOUND$")
+            set_target_properties(terminal_tests PROPERTIES
+                    MSVC_RUNTIME_LIBRARY "${HUXERUI_TERMINAL_MSVC_RUNTIME}"
+            )
+        endif ()
         target_link_libraries(terminal_tests PRIVATE HuxerUI::Terminal HuxerUI::testing)
         huxerui_enable_codegen(terminal_tests)
         add_test(NAME terminal.ui COMMAND terminal_tests)

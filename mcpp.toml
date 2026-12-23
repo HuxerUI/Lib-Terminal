@@ -13,13 +13,9 @@ resources = "resources"
 name      = "terminal"
 id        = "org.huxerui.terminal"
 namespace = "huxerui::terminal"
-# Hand-maintained modules/terminal.cppm: HuxerUI's strip_noncode() misparses the C++14 digit
-# separator in `10'000` (include/huxerui/terminal.h:65) as a char literal and omits entities after TerminalSize.
-# Drop this once HuxerUI fixes strip_noncode().
-cpp_modules_gen = false
 
 [dependencies]
-huxerui.huxerui = "0.5.5"
+huxerui.huxerui = "0.8.0"
 compat.utf8proc = "2.10.0"
 
 [targets.huxerui_terminal]

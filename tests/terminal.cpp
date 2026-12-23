@@ -743,6 +743,123 @@ void BatchedPaint() {
         "Adjacent same-color rows use one background rectangle below all text");
 }
 
+void ScrollInput() {
+  std::string body;
+  for (int i = 0; i < 30; ++i) {
+    body += (i < 10 ? "row-0" : "row-") + std::to_string(i) + (i == 29 ? "" : "\r\n");
+  }
+  const std::array<std::string_view, 1> chunks{body};
+  auto fixture = std::make_shared<Fixture>();
+  auto trace = std::make_shared<TransportTrace>();
+  trace->keep_open = true;
+  const auto app = TestApp(fixture, [weak = std::weak_ptr(fixture), trace, &chunks] {
+    UseApplicationTaskScope().Launch([weak, trace, &chunks]() -> Task<void> {
+      auto result = co_await OpenTransportAsync(std::make_unique<MemoryBackend>(trace, chunks));
+      if (auto fixture = weak.lock()) fixture->session = std::move(result).Value();
+    });
+  });
+  UiTest ui(app, {.viewport = {360, 240}});
+  Wait(ui, [&] { return HasText(ui, "row-29"); }, "Populate scrollback rows");
+  Check(!HasText(ui, "row-00"), "Oldest row must be in scrollback");
+
+  const auto bounds = ui.Find(UiSelector::Key("terminal")).One().bounds;
+  const Point center{bounds.x + bounds.width * 0.5F, bounds.y + bounds.height * 0.5F};
+  const float row_height = ui.FindSemantics(UiSemanticSelector::Label("row-29")).One().bounds.height;
+
+  // Wheel at bottom boundary does not consume downward scroll; upward wheel scrolls by 3 rows.
+  Check(ui.SendScroll({.position = center, .delta_y = 120.0F}) == Point{},
+        "Wheel down at live bottom is not consumed");
+  Check(ui.SendScroll({.position = center, .delta_y = -120.0F}).y == -120.0F,
+        "Wheel up consumes scroll into history");
+  ui.Pump();
+  Check(!HasText(ui, "row-29") && !HasText(ui, "row-27") && HasText(ui, "row-26"),
+        "Discrete wheel scrolls 3 rows into scrollback");
+  Check(ui.SendScroll({.position = center, .delta_y = 120.0F}).y == 120.0F,
+        "Wheel down returns to live screen");
+  ui.Pump();
+  Check(HasText(ui, "row-29"), "Wheel down restored live bottom");
+
+  // Continuous Gesture accumulates sub-row logical pixels instead of jumping 3 rows per packet.
+  Check(ui.SendScroll({.position = center, .delta_y = -row_height * 0.4F,
+                       .kind = ScrollInputKind::Gesture, .phase = ScrollPhase::Begin}).y != 0.0F,
+        "Gesture begin consumes sub-row vertical delta");
+  ui.Pump();
+  Check(HasText(ui, "row-29"), "Sub-row gesture delta does not jump a row early");
+  Check(ui.SendScroll({.position = center, .delta_y = -row_height * 0.4F,
+                       .kind = ScrollInputKind::Gesture, .phase = ScrollPhase::Update}).y != 0.0F,
+        "Gesture update consumes second sub-row delta");
+  ui.Pump();
+  Check(HasText(ui, "row-29"), "Accumulated delta below one cell height stays on the same row");
+  Check(ui.SendScroll({.position = center, .delta_y = -row_height * 0.35F,
+                       .kind = ScrollInputKind::Gesture, .phase = ScrollPhase::Update}).y != 0.0F,
+        "Gesture update crossing one cell height consumes delta");
+  ui.Pump();
+  Check(!HasText(ui, "row-29") && HasText(ui, "row-28"),
+        "Accumulated gesture delta scrolls by exactly one row");
+
+  // Horizontal-dominant gesture is ignored so an ancestor horizontal scroller can handle it.
+  Check(ui.SendScroll({.position = center, .delta_x = 24.0F, .delta_y = -2.0F,
+                       .kind = ScrollInputKind::Gesture, .phase = ScrollPhase::Update}) == Point{},
+        "Horizontal-dominant gesture is not consumed by terminal");
+
+  // Cancel discards any pending sub-row remainder.
+  Check(ui.SendScroll({.position = center, .delta_y = -row_height * 0.6F,
+                       .kind = ScrollInputKind::Gesture, .phase = ScrollPhase::Update}).y != 0.0F,
+        "Queue sub-row delta before cancellation");
+  ui.SendScroll({.position = center, .kind = ScrollInputKind::Gesture, .phase = ScrollPhase::Cancel});
+  ui.Pump();
+  Check(ui.SendScroll({.position = center, .delta_y = -row_height * 0.5F,
+                       .kind = ScrollInputKind::Gesture, .phase = ScrollPhase::Begin}).y != 0.0F,
+        "Fresh gesture starts after cancellation");
+  ui.Pump();
+  Check(HasText(ui, "row-28"), "Canceled sub-row remainder does not carry into next gesture");
+
+  // Platform Momentum follows Gesture End with platform_momentum and accumulates by row height.
+  ui.SendScroll({.position = center, .kind = ScrollInputKind::Gesture, .phase = ScrollPhase::End,
+                 .platform_momentum = true});
+  Check(ui.SendScroll({.position = center, .delta_y = -row_height * 1.1F,
+                       .kind = ScrollInputKind::Momentum, .phase = ScrollPhase::Begin}).y != 0.0F,
+        "Platform momentum consumes vertical delta");
+  ui.Pump();
+  Check(!HasText(ui, "row-28") && HasText(ui, "row-27"),
+        "Platform momentum scrolls proportionally by cell height");
+  ui.SendScroll({.position = center, .kind = ScrollInputKind::Momentum, .phase = ScrollPhase::End});
+  ui.Pump();
+  trace->closed = true;
+
+  // Mouse reporting mode also accumulates Gesture pixels rather than spamming button events per sub-row frame.
+  static constexpr std::array<std::string_view, 1> mouse_chunks{"\x1b[?1000hmouse\r\n"};
+  auto mouse_fixture = std::make_shared<Fixture>();
+  auto mouse_trace = std::make_shared<TransportTrace>();
+  mouse_trace->keep_open = true;
+  const auto mouse_app = TestApp(mouse_fixture, [weak = std::weak_ptr(mouse_fixture), mouse_trace] {
+    UseApplicationTaskScope().Launch([weak, mouse_trace]() -> Task<void> {
+      auto result = co_await OpenTransportAsync(std::make_unique<MemoryBackend>(mouse_trace, mouse_chunks));
+      if (auto fixture = weak.lock()) fixture->session = std::move(result).Value();
+    });
+  });
+  UiTest mouse_ui(mouse_app, {.viewport = {360, 240}});
+  Wait(mouse_ui, [&] { return HasText(mouse_ui, "mouse"); }, "Enable mouse wheel reporting");
+  const auto mrow = mouse_ui.FindSemantics(UiSemanticSelector::Label("mouse")).One().bounds;
+  const Point mpoint{mrow.x + mrow.height * 0.5F, mrow.y + mrow.height * 0.5F};
+  mouse_ui.SendPointer({.type = PointerEventType::Move, .pointer_id = 3, .position = mpoint,
+                        .device_kind = PointerDeviceKind::Mouse});
+  mouse_ui.Pump();
+  Check(mouse_ui.SendScroll({.position = mpoint, .delta_y = -mrow.height * 0.4F,
+                             .kind = ScrollInputKind::Gesture, .phase = ScrollPhase::Begin}).y != 0.0F,
+        "Mouse-mode gesture consumes sub-row delta");
+  mouse_ui.Pump(20ms);
+  Check(mouse_trace->writes.empty(), "Sub-row gesture delta does not emit mouse wheel sequence");
+  Check(mouse_ui.SendScroll({.position = mpoint, .delta_y = -mrow.height * 0.7F,
+                             .kind = ScrollInputKind::Gesture, .phase = ScrollPhase::Update}).y != 0.0F,
+        "Mouse-mode gesture crossing cell height consumes delta");
+  Wait(mouse_ui, [&] { return !mouse_trace->writes.empty(); },
+       "Accumulated mouse-mode gesture emits wheel report");
+  mouse_ui.SendScroll({.position = mpoint, .kind = ScrollInputKind::Gesture, .phase = ScrollPhase::End});
+  mouse_ui.Pump();
+  mouse_trace->closed = true;
+}
+
 #ifdef _WIN32
 void WindowsCommandLineQuoting() {
   const std::array<std::wstring, 3> wsl{L"-d", L"Ubuntu", L"--exec"};
@@ -821,6 +938,7 @@ int main() {
     SelectionDrag();
     PasteShortcut();
     BatchedPaint();
+    ScrollInput();
     try {
       FocusAndViewHandle();
       AutoFocusAfterModalExit();

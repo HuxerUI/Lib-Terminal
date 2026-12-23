@@ -8,10 +8,10 @@
 #include <stdexcept>
 #include <utility>
 
-#include <huxerui/clipboard.h>
 #include <huxerui/layout.h>
 #include <huxerui/presentation.h>
 #include <huxerui/theme.h>
+#include <huxerui/transfer.h>
 
 namespace huxerui::terminal {
 namespace {
@@ -190,18 +190,62 @@ public:
   }
 
   bool Wheel(const ScrollInputEvent& event) {
-    if (event.delta_y == 0) return false;
+    if (event.phase == ScrollPhase::Cancel) {
+      scroll_remainder_ = 0.0F;
+      return false;
+    }
+    const bool wheel = event.kind == ScrollInputKind::Wheel;
+    const bool end = event.phase == ScrollPhase::End;
+    if (wheel || event.phase == ScrollPhase::Begin) scroll_remainder_ = 0.0F;
+    if (event.delta_y == 0.0F || (!wheel && std::abs(event.delta_x) > std::abs(event.delta_y))) {
+      if (end) scroll_remainder_ = 0.0F;
+      return false;
+    }
     if (session_->mouse_mode && !event.modifiers.shift && !session_->viewport_top && last_mouse_) {
-      ReportMouse(*last_mouse_, event.modifiers);
-      const auto button = event.delta_y < 0 ? 4 : 5;
-      vterm_mouse_button(session_->terminal.get(), button, true, detail::Modifiers(event.modifiers));
-      vterm_mouse_button(session_->terminal.get(), button, false, detail::Modifiers(event.modifiers));
+      int steps = event.delta_y < 0.0F ? -1 : 1;
+      if (!wheel) {
+        const float step = std::max(1.0F, height_);
+        scroll_remainder_ += event.delta_y;
+        steps = static_cast<int>(std::trunc(scroll_remainder_ / step));
+        scroll_remainder_ -= static_cast<float>(steps) * step;
+        if (end) scroll_remainder_ = 0.0F;
+      }
+      if (steps != 0) {
+        ReportMouse(*last_mouse_, event.modifiers);
+        const int button = steps < 0 ? 4 : 5;
+        const int count = std::min(std::abs(steps), session_->snapshot.size.rows);
+        for (int i = 0; i < count; ++i) {
+          vterm_mouse_button(session_->terminal.get(), button, true, detail::Modifiers(event.modifiers));
+          vterm_mouse_button(session_->terminal.get(), button, false, detail::Modifiers(event.modifiers));
+        }
+      }
       return true;
     }
-    if (session_->alternate) return false;
+    if (session_->alternate) {
+      scroll_remainder_ = 0.0F;
+      return false;
+    }
     const auto previous = Top();
-    Scroll(event.delta_y < 0 ? -3 : 3);
-    return Top() != previous;
+    if (wheel) {
+      Scroll(event.delta_y < 0.0F ? -3 : 3);
+      return Top() != previous;
+    }
+    const bool can_scroll = (event.delta_y < 0.0F && previous > session_->FirstRow()) ||
+                            (event.delta_y > 0.0F && previous < session_->ScreenRow());
+    if (!can_scroll) {
+      scroll_remainder_ = 0.0F;
+      return false;
+    }
+    const float step = std::max(1.0F, height_);
+    scroll_remainder_ += event.delta_y;
+    const int lines = static_cast<int>(std::trunc(scroll_remainder_ / step));
+    scroll_remainder_ -= static_cast<float>(lines) * step;
+    if (lines != 0) Scroll(lines);
+    if ((lines < 0 && Top() == session_->FirstRow()) || (lines > 0 && Top() == session_->ScreenRow())) {
+      scroll_remainder_ = 0.0F;
+    }
+    if (end) scroll_remainder_ = 0.0F;
+    return true;
   }
 
   bool HoverHitTest(ViewNode&, Point point) const override { return attached_ && bounds_.Contains(point); }
@@ -642,6 +686,7 @@ private:
     focus_sync_needed_ = false;
     resize_task_.Cancel();
     resize_pending_ = false;
+    scroll_remainder_ = 0.0F;
     applied_palette_.reset();
   }
 
@@ -652,6 +697,7 @@ private:
     if (seen_alternate_ != session_->alternate) {
       seen_alternate_ = session_->alternate;
       selection_.reset();
+      scroll_remainder_ = 0.0F;
     }
     dirty_ = true;
     InvalidatePaint();
@@ -913,6 +959,7 @@ private:
   TaskHandle resize_task_;
   bool resize_pending_ = false;
   int draft_shift_ = 0;
+  float scroll_remainder_ = 0.0F;
   bool seen_alternate_ = false;
   bool touch_moved_ = false;
   bool touch_selected_ = false;

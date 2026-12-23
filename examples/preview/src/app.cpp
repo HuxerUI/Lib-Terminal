@@ -79,7 +79,7 @@ std::optional<ShellProfile> LocalShell() {
 #elif defined(__linux__) && !defined(__ANDROID__)
   return ShellProfile{"Bash", {.executable = "/bin/bash", .arguments = {"--noprofile", "--norc"}}};
 #elif defined(__APPLE__) && TARGET_OS_OSX
-  return ShellProfile{"Zsh", {.executable = "/bin/zsh", .arguments = {"-f"}};
+  return ShellProfile{"Zsh", {.executable = "/bin/zsh", .arguments = {"-f"}}};
 #else
   return {};
 #endif
@@ -238,16 +238,12 @@ View Preview() {
   const float tab_height = desktop ? 32.0F : 40.0F;
   ThemeDefinition toolbar_style;
   auto button_style = UseEnvironment<ButtonStyle>();
-  auto& surface = [](auto& style) -> auto& {
-    if constexpr (requires { style.normal; }) return style.normal;
-    else return style;
-  }(button_style);
-  surface.background = Color::Transparent();
+  button_style.normal.background = Color::Transparent();
   button_style.label_style = {Font::System(13.0F).WithWeight(FontWeight::Medium), colors.on_surface};
   button_style.padding = EdgeInsets{.left = 10.0F};
   button_style.minimum_width = 0.0F;
   button_style.minimum_height = tab_height;
-  surface.corner_radii = CornerRadii{7.0F};
+  button_style.normal.corner_radii = CornerRadii{7.0F};
   toolbar_style.Set(button_style);
   auto icon_style = UseEnvironment<IconButtonStyle>();
   icon_style.icon_size = 16.0F;
