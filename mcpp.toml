@@ -15,7 +15,7 @@ id        = "org.huxerui.terminal"
 namespace = "huxerui::terminal"
 
 [dependencies]
-huxerui.huxerui = "0.9.5"
+huxerui.huxerui = "0.9.6"
 compat.utf8proc = "2.10.0"
 
 [targets.huxerui_terminal]
